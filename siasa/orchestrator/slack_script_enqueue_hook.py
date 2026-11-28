@@ -13,9 +13,11 @@ hermes `pre_llm_call` 페이로드(stdin JSON)를 받아, intent regex로 "대�
 
 2026-11-29 회귀 수정: 예전엔 `is_first_turn`일 때만 판정해서, 스레드 댓글로 온
 "…대본을 써주세요"가 조용히 무시됐다. 이제 모든 턴을 판정하되, 오등록을 막으려고
-①명시적 요청형(써줘/작성해주세요/…)만 인정하고 ②"지금까지 조사한 내용" 같은 지시어
-요청은 앞 user 메시지의 따옴표 주제로 해석하며(없으면 되묻기) ③진행 중인 같은 주제는
-다시 등록하지 않는다.
+①명시적 요청형(생성동사+요청어미)만 인정하고 부정형·의무형은 제외하며
+②주제는 **따옴표로 명시된 것만** 쓴다: 현재 메시지의 따옴표, 또는 "지금까지 조사한 내용"
+같은 지시어 요청이면 앞 user 메시지의 따옴표. 없으면 등록하지 않고 되묻는다.
+(자유 문장에서 주제를 잘라내는 방식은 "대본 하나 써줘"→"하나"처럼 엉뚱한 주제를
+실제 제작에 넣어 폐기했다.) ③진행 중인 같은 주제는 다시 등록하지 않는다.
 """
 from __future__ import annotations
 
@@ -41,28 +43,22 @@ _REQUEST_PHRASE = (
     r"(줘|주세요|주십시오|주실래|줄래|줄\s*수\s*있\S*|줄\s*수|달라|부탁\S*)"
 )
 _REQUEST = re.compile(_REQUEST_PHRASE)
-# "쓰지 마세요", "만들지 말고" 같은 부정형은 생성요청이 아니다.
-_NEGATION = re.compile(r"(쓰|써|만들|작성|제작)\S*지\s*(마|말)")
+# 부정형("쓰지 마세요", "만들지 말고", "안 써줘도 돼")과 의무형("써줘야 하는데")은 생성요청이 아니다.
+_NEGATION = re.compile(
+    r"(쓰|써|만들|작성|제작)\S*지\s*(마|말|않)"
+    r"|안\s*(써|쓰|만들|작성|제작)"
+    r"|(써|만들어|작성해|제작해)\s*(줘|주)(도|야)"
+)
 # 앞 대화를 가리키는 요청: 메시지 자체엔 주제가 없다. ("다시"는 주제를 가리키지 않아 제외)
 _ANAPHORA = re.compile(
     r"(지금까지|해당|앞서|앞의|위에서|위\s*내용|위\s*정보|이\s*내용|그\s*내용|이\s*정보|그\s*정보|"
     r"이\s*주제|그\s*주제|조사한|말한|말씀|얘기한|이야기한|아까|방금|저번|이전|"
     r"이걸|그걸|이거|그거|이것|그것|이대로|그대로)"
 )
-# 주제 끝에 남는 조사("특별법으로", "금리에 대해"). 단독 "로"는 주제어("도로")를 깨므로 제외.
-_TRAILING_PARTICLE = re.compile(r"\s*(으로|에\s*대해서?|에\s*대한|에\s*관해서?|에\s*관한)$")
 # 여닫는 따옴표가 짝을 이뤄야 한다(닫는 따옴표와 다음 여는 따옴표 사이를 주제로 오인하지 않게).
 _QUOTED = re.compile(r"“([^”\n]+)”|\"([^\"\n]+)\"|‘([^’\n]+)’|「([^」\n]+)」|『([^』\n]+)』")
 _MIN_TOPIC_LEN = 2
 _MAX_TOPIC_LEN = 60
-# 주제 추출용 생성-토큰 제거(요청 어미 묶음 먼저). 단독 음절(써/쓰/줘)은 제거하지 않는다
-# (주제어 예: "쓰레기 정책"의 오삭제 방지).
-_GEN_TOKENS = re.compile(
-    _REQUEST_PHRASE
-    + r"|대본(을|를|은|는|이|가|으로)?|주제는|주제로|주제:|작성|제작|만들어|다시|좀|부탁\S*"
-)
-# 추출 결과가 문장 잔해(어미)로 끝나면 주제가 아니다 → 되묻는다.
-_VERBAL_END = re.compile(r"(요|줘|세요|니다|까|니|해|라|고)$")
 _ACTIVE_STATUS = {"pending", "in_progress"}
 
 AddTopic = Callable[..., dict]
@@ -84,11 +80,6 @@ def _is_generation(msg: str) -> bool:
     return bool(_HAS_SCRIPT.search(msg) and _REQUEST.search(msg))
 
 
-def _valid_topic(topic: str) -> bool:
-    return (_MIN_TOPIC_LEN <= len(topic) <= _MAX_TOPIC_LEN
-            and not _VERBAL_END.search(topic))
-
-
 def _quoted(msg: str) -> str:
     """짝이 맞는 첫 따옴표 주제(너무 짧은 건 건너뛴다)."""
     for m in _QUOTED.finditer(msg):
@@ -96,13 +87,6 @@ def _quoted(msg: str) -> str:
         if _MIN_TOPIC_LEN <= len(text) <= _MAX_TOPIC_LEN:
             return text
     return ""
-
-
-def _extract_topic(msg: str) -> str:
-    stripped = _GEN_TOKENS.sub(" ", msg)
-    topic = re.sub(r"\s+", " ", stripped).strip(" ,.?!—-")
-    topic = _TRAILING_PARTICLE.sub("", topic).strip()
-    return topic if _valid_topic(topic) else ""
 
 
 def _content_text(content) -> str:
@@ -136,7 +120,7 @@ def _resolve_topic(msg: str, history) -> str:
         return quoted
     if _ANAPHORA.search(msg):
         return _topic_from_history(history, msg)
-    return _extract_topic(msg)
+    return ""  # 따옴표 주제가 없으면 추측하지 않는다(되묻기)
 
 
 def _find_active(topic: str, load_queue: LoadQueue | None) -> dict | None:
@@ -158,8 +142,9 @@ def _ctx(text: str) -> str:
 
 
 def _ask_topic_ctx() -> str:
-    return _ctx("[시스템] 사용자가 대본 생성을 요청했으나 주제를 특정하지 못해 제작 큐에 "
-                "등록하지 않았다. 어떤 주제로 만들지 따옴표로 한 줄만 되물어라. "
+    return _ctx("[시스템] 사용자가 대본 생성을 요청했으나 따옴표로 명시된 주제가 없어 제작 큐에 "
+                "등록하지 않았다. 주제를 따옴표로 감싸 다시 요청해 달라고 한 줄로 안내하라 "
+                "(예: “전세사기 특별법” 대본 써줘). "
                 "진행 중·완료라고 말하지 말고, 직접 대본을 쓰지 말 것.")
 
 
