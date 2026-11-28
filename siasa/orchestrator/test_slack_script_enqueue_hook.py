@@ -200,3 +200,69 @@ def test_제작_verb_also_triggers():
     out = process_payload(_payload("국민연금 개혁 대본 제작해줘"), rec)
     assert len(rec.calls) == 1 and rec.calls[0]["topic"] == "국민연금 개혁"
     assert json.loads(out)["context"]
+
+
+# --- 리뷰 REQUEST_CHANGES(45cb43d) 재현 케이스 ---
+
+@pytest.mark.parametrize("msg", [
+    "대본 진행상황 알려주세요 부탁",
+    "대본이 아직 안 나왔는데 확인 부탁드려요",
+    "대본 파일 어디 있는지 알려줘 부탁",
+    "이 대본 검토 부탁드립니다",
+    "대본 1번 어떻게 됐는지 확인 부탁",
+    "대본 완성되면 알려 주세요 부탁드립니다",
+    "대본 수정해줘 부탁",
+    "대본 쓰지 마세요 부탁해요",
+    "대본 쓰지 말고 기다려줘",
+    "대본 만들지 마",
+])
+def test_non_generation_부탁_or_negation_is_noop(msg):
+    # 생성동사 없이 '부탁'만 있거나 부정형이면 등록하지 않는다(실제 제작이 돈다)
+    rec = _Recorder()
+    out = process_payload(_payload(msg, is_first_turn=False), rec)
+    assert rec.calls == [] and out == ""
+
+
+@pytest.mark.parametrize("msg,topic", [
+    ("대본 작성 부탁드려요 주제는 부동산 PF", "부동산 PF"),
+    ("부동산 PF 대본 작성해 주세요", "부동산 PF"),
+    ("부동산 PF 대본 써 줘", "부동산 PF"),
+    ("대본 써줘 \"A\" 그리고 \"부동산 PF\"", "부동산 PF"),
+])
+def test_topic_extraction_normalizes_endings_and_quotes(msg, topic):
+    rec = _Recorder()
+    process_payload(_payload(msg), rec)
+    assert [c["topic"] for c in rec.calls] == [topic]
+
+
+@pytest.mark.parametrize("msg", ["대본 작성해 주세요", "대본 좀 써 주세요"])
+def test_request_without_topic_after_normalization_asks(msg):
+    rec = _Recorder()
+    out = process_payload(_payload(msg), rec)
+    assert rec.calls == [] and "주제" in json.loads(out)["context"]
+
+
+def test_다시_아까_is_anaphoric_and_uses_history():
+    rec = _Recorder()
+    cur = "아까 쓴 대본 다시 써줘"
+    hist = _thread("“전세사기 특별법” 제목 추천해줘", cur)
+    process_payload(_payload(_REPLY + cur, is_first_turn=False, conversation_history=hist), rec)
+    assert [c["topic"] for c in rec.calls] == ["전세사기 특별법"]
+
+
+def test_다시_without_history_topic_asks():
+    rec = _Recorder()
+    out = process_payload(_payload("아까 쓴 대본 다시 써줘", is_first_turn=False), rec)
+    assert rec.calls == [] and "주제" in json.loads(out)["context"]
+
+
+def test_trailing_으로_particle_is_stripped():
+    rec = _Recorder()
+    process_payload(_payload("전세사기 특별법으로 대본 작성 부탁드립니다"), rec)
+    assert [c["topic"] for c in rec.calls] == ["전세사기 특별법"]
+
+
+def test_말씀드린_주제_is_anaphoric():
+    rec = _Recorder()
+    out = process_payload(_payload("대본 써줘 말씀드린 주제로", is_first_turn=False), rec)
+    assert rec.calls == [] and "주제" in json.loads(out)["context"]
