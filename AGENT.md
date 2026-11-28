@@ -38,7 +38,7 @@
 
 절차:
 
-1. **사전**: trend-researcher 협의(chat)로 주제/앵글 선택.
+1. **사전**: trend-researcher 협의(chat)로 주제/앵글 선택. (사용자가 주제를 직접 정했으면 생략: SOUL.md 참조)
 2. **등록(즉답)**: `terminal`로 한 줄 — 큐에 등록하고 **즉시 종료**(블로킹 없음).
 
        python3 /opt/data/db/topics/topic_queue.py add --topic "<주제>" --angle "<앵글>" --type C
