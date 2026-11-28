@@ -7,7 +7,7 @@ import pytest
 from handoff_to_video import resolve_work_dir, handoff, _parse_args
 
 
-def _make_script(tmp_path, text="대본 본문.\n복잡한 세상, 제대로 읽어갑시다."):
+def _make_script(tmp_path, text="대본 본문.\n복잡한 세상, 같이 제대로 읽어가요."):
     p = tmp_path / "src" / "대본.txt"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text, encoding="utf-8")
@@ -31,7 +31,7 @@ def test_handoff_copies_to_date_dir(tmp_path):
     wd = str(tmp_path / "work")
     dest = handoff(src, "2026-06-20", wd)
     assert dest == str(Path(wd) / "2026-06-20" / "대본.txt")
-    assert Path(dest).read_text(encoding="utf-8").endswith("제대로 읽어갑시다.")
+    assert Path(dest).read_text(encoding="utf-8").endswith("같이 제대로 읽어가요.")
 
 
 def test_handoff_dest_filename_is_nfc(tmp_path):
@@ -49,10 +49,10 @@ def test_handoff_refuse_if_exists(tmp_path):
 
 
 def test_handoff_force_overwrites(tmp_path):
-    src = _make_script(tmp_path, text="첫 버전.\n복잡한 세상, 제대로 읽어갑시다.")
+    src = _make_script(tmp_path, text="첫 버전.\n복잡한 세상, 같이 제대로 읽어가요.")
     wd = str(tmp_path / "work")
     handoff(src, "2026-06-20", wd)
-    src2 = _make_script(tmp_path / "v2", text="둘째 버전.\n복잡한 세상, 제대로 읽어갑시다.")
+    src2 = _make_script(tmp_path / "v2", text="둘째 버전.\n복잡한 세상, 같이 제대로 읽어가요.")
     dest = handoff(src2, "2026-06-20", wd, force=True)
     assert "둘째 버전" in Path(dest).read_text(encoding="utf-8")
 

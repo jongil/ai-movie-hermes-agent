@@ -50,16 +50,16 @@ def _slug(topic: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in topic)[:40] or "episode"
 
 
-def _default_produce(topic: str, workspace: str) -> dict:
+def _default_produce(topic: str, workspace: str, script_type: str = "C") -> dict:
     from produce_episode import produce_episode
-    return produce_episode(topic, workspace)
+    return produce_episode(topic, workspace, script_type=script_type)
 
 
 def run_once(
     queue_path: str = QUEUE_PATH,
     lock_path: str = LOCK_PATH,
     workspace_base: str = WORKSPACE_BASE,
-    produce_runner: Callable[[str, str], dict] | None = None,
+    produce_runner: Callable[[str, str, str], dict] | None = None,
 ) -> str | None:
     """1 tick = 최대 1편. 락 점유/빈 큐면 None(silent). 성공 메시지 반환, 실패 예외."""
     produce_runner = produce_runner or _default_produce
@@ -71,7 +71,7 @@ def run_once(
             return None                               # 빈 큐 → silent
         ws = str(Path(workspace_base) / _slug(topic["topic"]))
         try:
-            rep = produce_runner(topic["topic"], ws)
+            rep = produce_runner(topic["topic"], ws, topic.get("type") or "C")
         except Exception:
             attempts = bump_attempts(topic["id"], queue_path)
             # 상한 전이면 pending 재큐(다음 tick 재시도), 초과면 error. 실패는 그대로 전파(stderr 가시성).

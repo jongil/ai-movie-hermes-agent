@@ -3,6 +3,7 @@
 생성·seo는 주입 runner로 stub. 6분 GPU LoRA는 dev 루프 금지(E2E 1회 별도 수용검사).
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,7 +11,7 @@ import produce_episode as pe
 from produce_episode import produce_episode, _default_workspace, _parse_args
 
 
-def _gen_stub(script="대본 본문.\n복잡한 세상, 제대로 읽어갑시다.", review="검수: 수치 3개"):
+def _gen_stub(script="대본 본문.\n복잡한 세상, 같이 제대로 읽어가요.", review="검수: 수치 3개"):
     """call_writer 대역 — 대본.txt + .review.txt를 워크스페이스에 쓴다."""
     def runner(topic, out_path):
         from pathlib import Path
@@ -112,3 +113,29 @@ def test_seo_runner_invokes_seo_director(monkeypatch):
     out = pe._seo_via_chat("대본내용")
     assert "-p" in captured["cmd"] and "seo-director" in captured["cmd"]
     assert out == "제목: X"
+
+
+def test_gen_runner_passes_script_type(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(pe.subprocess, "run", lambda cmd, **kw: captured.update(cmd=cmd))
+    pe._gen_via_call_writer("주제", "/tmp/o.txt", "B")
+    cmd = captured["cmd"]
+    assert cmd[-1] == "B"
+    assert '--type "$5"' in cmd[2]
+
+
+def test_default_gen_runner_uses_script_type(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_gen(topic, out_path, script_type="C"):
+        seen["type"] = script_type
+        Path(out_path).write_text("본문", encoding="utf-8")
+
+    monkeypatch.setattr(pe, "_gen_via_call_writer", fake_gen)
+    pe.produce_episode("주제", str(tmp_path / "ep"), seo_runner=_seo_stub(), script_type="A")
+    assert seen["type"] == "A"
+
+
+def test_parse_args_type():
+    assert pe._parse_args(["--topic", "t"]).type == "C"
+    assert pe._parse_args(["--topic", "t", "--type", "B"]).type == "B"

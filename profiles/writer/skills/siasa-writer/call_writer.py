@@ -8,7 +8,7 @@ writer 프로필은 in-context로 대본을 직접 쓰지 않고, 이 헬퍼로 
 
 산출:
   <out>.txt          seam 입력 대본 (split_scenes.py 입력)
-  <out>.review.txt   발행 전 사람 수치 검수 체크리스트
+  <out>.review.txt   발행 전 사람 수치 검수 체크리스트 + 품질 A/B + 몰입·형식 진단(validate.py)
 
 수치는 모델이 신뢰 불가(주입 프로브로 확정) → 검수리스트로 전수검증 후 발행.
 
@@ -19,11 +19,12 @@ writer 프로필은 in-context로 대본을 직접 쓰지 않고, 이 헬퍼로 
 
 실행:
   python3 call_writer.py "<주제>" [출력경로] [--seeds 11,42] \
-      [--min-chars 4500] [--max-new-tokens 5200]
+      [--min-chars 4500] [--max-new-tokens 5200] [--type C]
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -35,6 +36,10 @@ DEFAULT_URL = "http://gateway:8000"
 # 게이트웨이는 upstream writer 호출 동안 GPU 락(WRITER_LEASE 3900s)을 보유할 수 있다.
 # best-of-N 생성 + 락 대기까지 흡수하도록 넉넉히 잡는다(짧은 타임아웃 = 거짓 실패).
 TIMEOUT_SECONDS = 4000
+# HERMES_HOME/siasa/writer/validate.py (이 파일: HERMES_HOME/profiles/writer/skills/siasa-writer/)
+VALIDATE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "siasa", "writer", "validate.py"
+)
 
 
 def format_review(report: dict) -> str:
@@ -97,6 +102,28 @@ def format_quality(q: dict) -> str:
     return "\n".join(lines)
 
 
+def format_validate(script: str, script_type: str, validate_path: str = VALIDATE_PATH) -> str:
+    """새 지침 형식·몰입 진단(validate.py) 텍스트. 표면화만 하고 실패해도 예외를 내지 않는다.
+
+    현재 LoRA(임한수 코퍼스 학습)는 문장 길이·어미 항목을 자주 넘긴다 → 수정 지시 근거로 쓴다.
+    """
+    header = [
+        "=" * 60,
+        f"몰입·형식 진단 — validate.py (type={script_type} · 자동 차단 아님 · 수정 근거)",
+        "=" * 60,
+    ]
+    try:
+        spec = importlib.util.spec_from_file_location("siasa_validate", validate_path)
+        if spec is None or spec.loader is None or not os.path.exists(validate_path):
+            raise ImportError(validate_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        report = mod.format_report(mod.validate(script, script_type))
+    except Exception as exc:  # 진단 실패가 대본 산출을 막지 않게 한다
+        return "\n".join(header + [f"validate 실행 불가: {exc}"])
+    return "\n".join(header + [report])
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="ASB /v1/writer 대본 생성 클라이언트")
     ap.add_argument("topic", help="대본 주제")
@@ -109,6 +136,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--seeds", default="11,42", help="best-of-N 시드 (쉼표구분, 기본 11,42)")
     ap.add_argument("--min-chars", type=int, default=4500)
     ap.add_argument("--max-new-tokens", type=int, default=5200)
+    ap.add_argument("--type", default="C", choices=("A", "B", "C"),
+                    help="대본 타입(A 생활 팩트 / B 가계 데이터 / C 사회현상 해설), validate 문장 길이 기준")
     return ap.parse_args(argv)
 
 
@@ -179,6 +208,7 @@ def main(argv: list[str]) -> int:
     body = format_review(review)
     if quality:                                  # 게이트웨이가 품질 A/B를 함께 반환하면 사이드카에 추가
         body += "\n\n" + format_quality(quality)
+    body += "\n\n" + format_validate(script, args.type)
     with open(review_path, "w", encoding="utf-8") as fh:
         fh.write(body)
 

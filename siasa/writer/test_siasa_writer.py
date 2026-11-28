@@ -3,7 +3,11 @@ from siasa_writer import build_user_prompt, pick_best, OUTLINE, CLOSE, SYSTEM, S
 import script_guard as g
 
 BODY = open(__file__.replace("test_siasa_writer.py", "fixture_good.txt"), encoding="utf-8").read()
-BODY = BODY.split(CLOSE)[0].strip()
+BODY = BODY.split("나는 투자를 오래 해온 사람이지만")[0].strip()   # 옛 면책·클로징 앞 순수 본문
+
+
+def test_close_matches_guard_closing():
+    assert CLOSE == g.CLOSING
 
 
 def test_prompt_contains_all_sections():

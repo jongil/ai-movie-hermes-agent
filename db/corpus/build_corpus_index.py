@@ -18,9 +18,9 @@ import sys
 import unicodedata
 from pathlib import Path
 
-# 현행 컨벤션 선별용(구조 게이트 통과편 = 현행 39편)
+# 과거 발행본 선별용(구조 게이트 통과편 = 임한수 시기 39편, 옛 클로징 기준)
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "siasa" / "writer"))
-from script_guard import is_publishable  # noqa: E402
+from script_guard import LEGACY_CLOSING, is_publishable  # noqa: E402
 
 DEFAULT_GLOB = "/Users/gdash/docs/경제베테랑-youtube/2026-*/대본.txt"
 # 현행 컨벤션 시작(2026-04-13) 이후 전부 C(맥락 해설형). 5월+ 사용자 확정, 04월 16편은
@@ -68,7 +68,7 @@ def build_index(corpus_glob: str = DEFAULT_GLOB) -> list[dict[str, str]]:
     records: list[dict[str, str]] = []
     for path in sorted(glob.glob(corpus_glob)):
         text = Path(path).read_text(encoding="utf-8")
-        if not is_publishable(text):             # 현행 컨벤션만(구포맷 제외)
+        if not is_publishable(text, closing=LEGACY_CLOSING):  # 임한수 시기 컨벤션만(구포맷 제외)
             continue
         day_dir = os.path.dirname(path)
         date = os.path.basename(day_dir)

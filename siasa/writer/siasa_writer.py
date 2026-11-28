@@ -7,7 +7,7 @@ LoRA의 완결 아크 학습 때문에 ~2.5K 천장에 막혀 채택 안 함.
 from __future__ import annotations
 import re
 
-CLOSE = "복잡한 세상, 제대로 읽어갑시다"
+CLOSE = "복잡한 세상, 같이 제대로 읽어가요"  # = script_guard.CLOSING (2026-11-29 이민수 의식)
 # 문장길이 레버 — 스파이크 GO(avg_slen 43.8→35.5, −19%, 부수피해0)로 검증.
 # system+user 양쪽 주입이 검증된 형태(plans/20260616-1757-writer-prompt-lever-spike.md).
 SLEN_GUIDE = (
