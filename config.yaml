@@ -458,6 +458,8 @@ security:
 cron:
   wrap_response: true
   max_parallel_jobs: null
+  # 대본 제작 1편에 10~40분 걸림. 기본값 120초면 강제 종료돼 락이 남는다(2026-11-29).
+  script_timeout_seconds: 3600
 kanban:
   dispatch_in_gateway: true
   dispatch_interval_seconds: 60
