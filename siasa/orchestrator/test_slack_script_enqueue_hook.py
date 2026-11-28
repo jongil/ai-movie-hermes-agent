@@ -25,10 +25,114 @@ class _Recorder:
         return {"id": len(self.calls), "topic": topic, "status": "pending"}
 
 
-def test_second_turn_is_noop():
+_REPLY = '[Replying to: "오늘 무슨 역할 하는지 한 줄로 알려줘"]  [gdash86] '
+
+
+def _thread(*user_msgs, assistant="네, 정리해 드렸습니다."):
+    """슬랙 스레드 history(user/assistant 교대). 마지막 user가 현재 메시지."""
+    hist = []
+    for m in user_msgs:
+        hist.append({"role": "user", "content": _REPLY + m})
+        hist.append({"role": "assistant", "content": assistant})
+    return hist[:-1]  # 현재 user 메시지에는 아직 답이 없다
+
+
+def test_second_turn_explicit_request_enqueues():
+    # 스레드 2번째 턴이어도 명시적 생성요청이면 등록한다(2026-11-29 회귀: 첫 턴 게이트로 누락)
     rec = _Recorder()
     out = process_payload(_payload("전세사기 대본 써줘", is_first_turn=False), rec)
+    assert [c["topic"] for c in rec.calls] == ["전세사기"]
+    assert json.loads(out)["context"]
+
+
+def test_thread_followup_uses_quoted_topic_from_history():
+    # 실제 회귀 재현: 앞 턴에서 따옴표로 준 주제 + "지금까지 조사한 내용으로 대본 써주세요"
+    rec = _Recorder()
+    cur = "그럼 지금까지 조사한 내용 판단으로 대본을 써주세요."
+    hist = _thread("“전세사기 특별법” 영상 제목 3개 추천해줘", cur)
+    out = process_payload(
+        _payload(_REPLY + cur, is_first_turn=False, conversation_history=hist), rec)
+    assert [c["topic"] for c in rec.calls] == ["전세사기 특별법"]
+    assert "전세사기 특별법" in json.loads(out)["context"]
+
+
+def test_anaphoric_request_without_history_topic_asks_not_enqueue():
+    rec = _Recorder()
+    cur = "그럼 지금까지 조사한 내용 판단으로 대본을 써주세요."
+    hist = _thread("오늘 무슨 역할 하는지 알려줘", cur,
+                   assistant="“다른 주제”를 제안합니다.")  # assistant 따옴표는 주제로 쓰지 않는다
+    out = process_payload(
+        _payload(_REPLY + cur, is_first_turn=False, conversation_history=hist), rec)
+    assert rec.calls == []
+    assert "주제" in json.loads(out)["context"]
+
+
+@pytest.mark.parametrize("msg", [
+    "아 … 그러면 지금 대본은 작성이 안되있는거야?",
+    "그럼 해당 정보 토대로 대본 작성이 가능한가요?",
+    "이 내용이 대본을 썻다고 보는거야?",
+    "어느정도 됐나요?",
+    "대본 다 만들어졌어?",
+])
+def test_status_questions_in_thread_are_noop(msg):
+    # 진행상황·가능여부 질문은 생성요청이 아니다 → 등록하면 중복 제작이 돈다
+    rec = _Recorder()
+    hist = _thread("“전세사기 특별법” 영상 제목 3개 추천해줘", msg)
+    out = process_payload(
+        _payload(_REPLY + msg, is_first_turn=False, conversation_history=hist), rec)
     assert out == "" and rec.calls == []
+
+
+def test_polite_can_you_request_enqueues():
+    rec = _Recorder()
+    process_payload(_payload("전세사기 특별법 대본 써줄 수 있나요?"), rec)
+    assert [c["topic"] for c in rec.calls] == ["전세사기 특별법"]
+
+
+def test_replying_to_prefix_is_stripped_from_topic():
+    rec = _Recorder()
+    process_payload(_payload(_REPLY + "국민연금 개혁 대본 써줘"), rec)
+    assert [c["topic"] for c in rec.calls] == ["국민연금 개혁"]
+
+
+def test_quoted_topic_in_current_message_wins():
+    rec = _Recorder()
+    process_payload(_payload("“전세사기 특별법” 이걸로 대본 작성해주세요"), rec)
+    assert [c["topic"] for c in rec.calls] == ["전세사기 특별법"]
+
+
+def test_history_list_content_parts_supported():
+    rec = _Recorder()
+    cur = "위 내용으로 대본 만들어줘"
+    hist = [{"role": "user", "content": [{"type": "text", "text": "\"금리 인하\" 제목 추천해줘"}]},
+            {"role": "assistant", "content": "제목 3개입니다."}]
+    process_payload(_payload(cur, is_first_turn=False, conversation_history=hist), rec)
+    assert [c["topic"] for c in rec.calls] == ["금리 인하"]
+
+
+def test_duplicate_active_topic_not_reenqueued():
+    rec = _Recorder()
+    queue = [{"id": 7, "topic": "전세사기 특별법", "status": "pending"}]
+    out = process_payload(_payload("전세사기 특별법 대본 써줘"), rec, load_queue=lambda: queue)
+    assert rec.calls == []
+    ctx = json.loads(out)["context"]
+    assert "id=7" in ctx and "이미" in ctx
+
+
+def test_done_topic_can_be_reenqueued():
+    rec = _Recorder()
+    queue = [{"id": 3, "topic": "전세사기 특별법", "status": "done"}]
+    process_payload(_payload("전세사기 특별법 대본 써줘"), rec, load_queue=lambda: queue)
+    assert [c["topic"] for c in rec.calls] == ["전세사기 특별법"]
+
+
+def test_queue_load_failure_still_enqueues():
+    def broken():
+        raise OSError("read fail")
+
+    rec = _Recorder()
+    process_payload(_payload("전세사기 특별법 대본 써줘"), rec, load_queue=broken)
+    assert len(rec.calls) == 1
 
 
 def test_non_generation_message_is_noop():
