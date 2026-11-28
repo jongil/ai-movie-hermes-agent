@@ -26,11 +26,13 @@ import os
 import re
 import sys
 import unicodedata
+from pathlib import Path
 from typing import Callable
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # siasa/orchestrator → repo/db/topics (cron_produce.py와 동일 import 패턴)
 sys.path.insert(0, os.path.join(_HERE, "..", "..", "db", "topics"))
+_HOME = Path(_HERE).parent.parent  # 컨테이너에선 /opt/data (HERMES_HOME)
 
 _REPLY_PREFIX = re.compile(r'^\s*\[Replying to:\s*(?:"[^"]*"|[^\]]*)\]\s*')
 _SENDER = re.compile(r"^\s*\[[^\]]*\]\s*")
@@ -222,6 +224,16 @@ def process_payload(payload, add_topic: AddTopic, load_queue: LoadQueue | None =
     return _enqueued_ctx(rec, topic)
 
 
+def respond(payload, add_topic: AddTopic, load_queue: LoadQueue | None = None,
+            home: Path | None = None) -> str:
+    """생성요청이면 큐 등록 컨텍스트, 아니면 상태 질문일 때 실시간 상태 컨텍스트(status_context)."""
+    out = process_payload(payload, add_topic, load_queue=load_queue)
+    if out:
+        return out
+    import status_context  # noqa: E402 (지연 import: status_context가 이 모듈을 참조)
+    return status_context.status_payload(payload, home or _HOME)
+
+
 def _real_add_topic(topic, angle="", type="C"):
     import topic_queue  # noqa: E402 (런타임 path 주입 후 import)
     return topic_queue.add_topic(topic, angle=angle, type=type)
@@ -239,7 +251,7 @@ def main() -> int:
         print("")
         return 0
     try:
-        out = process_payload(payload, _real_add_topic, load_queue=_real_load_queue)
+        out = respond(payload, _real_add_topic, load_queue=_real_load_queue)
     except Exception:
         out = ""
     print(out)
