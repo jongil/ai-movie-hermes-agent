@@ -1,0 +1,21 @@
+# Sprint 0 spike compose — Hermes on ASB network, local Ollama, no messaging gateway.
+# Container idles (sleep infinity); run CLI via: docker exec -it hermes hermes <cmd>
+services:
+  hermes:
+    image: hermes-agent
+    container_name: hermes
+    restart: unless-stopped
+    networks: [asb]
+    volumes:
+      - /home/gdash86/project/ai-movie-hermes-agent:/opt/data
+    environment:
+      - HERMES_UID=1000
+      - HERMES_GID=1000
+      - OLLAMA_BASE_URL=http://ai-source-builder-ollama-1:11434/v1
+      - OLLAMA_API_KEY=ollama
+      - CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN}
+    command: ["sleep", "infinity"]
+networks:
+  asb:
+    external: true
+    name: ai-source-builder_asb

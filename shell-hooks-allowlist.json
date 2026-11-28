@@ -1,0 +1,10 @@
+{
+  "approvals": [
+    {
+      "approved_at": "2026-06-16T23:49:44.377618Z",
+      "command": "python3 /opt/data/siasa/orchestrator/slack_script_enqueue_hook.py",
+      "event": "pre_llm_call",
+      "script_mtime_at_approval": "2026-06-16T23:49:00.314493Z"
+    }
+  ]
+}
