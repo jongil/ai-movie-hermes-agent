@@ -18,7 +18,8 @@ from pathlib import Path
 _STATUS = re.compile(
     r"(진행|상태|현황|어디까지|얼마나|어느\s*정도|어디|위치|결과|파일|"
     r"됐|되었|졌|되가|되어\s*가|돼\s*가|나왔|나왓|끝났|완료|"
-    r"이슈|문제|오류|에러|실패|큐|목록)"
+    r"이슈|문제|오류|에러|실패|큐|목록|"
+    r"잇|있나|언제|몇\s*개|남았|성공|올라|대기|끝나|완성|아직)"
 )
 _MAX_ROWS = 8
 _MAX_CRON_SCAN = 8
@@ -54,7 +55,7 @@ def _queue_rows(home: Path) -> list[dict]:
 
 
 def _row_line(home: Path, rec: dict) -> str:
-    topic = str(rec.get("topic", ""))
+    topic = str(rec.get("topic") or "")
     status = str(rec.get("status", "?"))
     if status == "error" and rec.get("attempts"):
         status = f"error(시도 {rec.get('attempts')}회)"

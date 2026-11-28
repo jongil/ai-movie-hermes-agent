@@ -189,3 +189,19 @@ def test_gateway_json_error_is_summarized(tmp_path):
     ctx = sc.build_status_context(tmp_path)
     assert "gateway HTTP 503 BACKEND_UNAVAILABLE: writer returned no candidates" in ctx
     assert "Traceback" not in ctx and "{" not in ctx
+
+
+# --- 리뷰(a639794) 반영: 놓치던 상태 질문 / null 주제 ---
+
+@pytest.mark.parametrize("msg", [
+    "대본 파일 잇나요?", "언제 끝나?", "몇 개 남았어?", "성공했어?", "유튜브에 올라갔어?",
+    "대기 중인거 있어?", "다 완성됐어?", "아직이야?",
+])
+def test_more_status_questions_detected(msg):
+    assert sc.is_status_question(msg)
+
+
+def test_null_topic_is_not_shown_as_None(tmp_path):
+    _write_queue(tmp_path, [{"id": 1, "topic": None, "status": "pending"}])
+    ctx = sc.build_status_context(tmp_path)
+    assert "None" not in ctx and "id=1" in ctx
