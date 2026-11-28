@@ -98,15 +98,33 @@ def strip_closing_tail(text: str) -> str:
     return "\n".join(lines).rstrip()
 
 
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _is_ritual_sentence(sentence: str) -> bool:
+    return bool(_SIGNOFF_RE.search(sentence) or _TAIL_DISCLAIMER_RE.search(sentence))
+
+
 def _strip_tail_ritual_lines(body: str) -> str:
-    """본문 끝의 사인오프·면책 줄을 벗긴다. 빈 줄은 건너뛰고, 해당 없는 줄을 만나면 멈춘다."""
+    """본문 끝의 사인오프·면책 문장을 벗긴다.
+
+    끝 줄부터 문장 단위로 본다. 의식 문장만 빼고, 같은 줄의 본문 문장은 남긴다.
+    본문 문장이 남는 줄을 만나면 멈춘다. 빈 줄은 건너뛴다.
+    """
     lines = body.rstrip().splitlines()
     while lines:
         last = lines[-1].strip()
-        if not last or _SIGNOFF_RE.search(last) or _TAIL_DISCLAIMER_RE.search(last):
+        if not last:
             lines.pop()
             continue
-        break
+        sentences = [s for s in _SENT_SPLIT_RE.split(last) if s.strip()]
+        kept = [s for s in sentences if not _is_ritual_sentence(s)]
+        if len(kept) == len(sentences):
+            break
+        if kept:
+            lines = lines[:-1] + [" ".join(kept)]
+            break
+        lines.pop()
     return "\n".join(lines).rstrip()
 
 

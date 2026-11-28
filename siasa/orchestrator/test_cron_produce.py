@@ -133,3 +133,15 @@ def test_slug_and_parse_args():
     assert _slug("환율 급등!") == "환율_급등_"
     ns = _parse_args(["--queue", "/q", "--lock", "/l"])
     assert ns.queue == "/q" and ns.lock == "/l"
+
+
+def test_invalid_queue_type_falls_back_to_c(tmp_path):
+    # 큐에 A/B/C 밖의 값이 들어와도 제작이 매번 실패하지 않게 C로 대체
+    import json
+    q, lock, ws = _paths(tmp_path)
+    Path(q).write_text(json.dumps({"id": 1, "date": "2026-06-16", "topic": "주제", "angle": "",
+                                   "type": "d", "status": "pending"}, ensure_ascii=False) + "\n",
+                       encoding="utf-8")
+    prod = _ok_producer()
+    run_once(q, lock, ws, produce_runner=prod)
+    assert prod.calls[0][2] == "C"

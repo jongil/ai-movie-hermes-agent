@@ -205,3 +205,17 @@ def test_strip_closing_tail_removes_legacy_ritual():
 def test_strip_closing_tail_no_closing_passthrough():
     text = "본문만 있습니다. 클로징 없음."
     assert strip_closing_tail(text) == text
+
+
+def test_ensure_closing_keeps_body_sentence_on_disclaimer_line():
+    # 같은 줄에 본문 문장 + 면책 문장 → 면책 문장만 빠지고 본문 문장은 남는다
+    out = ensure_closing(BODY + "\n결론은 이겁니다. 저는 전문가는 아닙니다.\n\n" + LEGACY_CLOSING + ".")
+    assert "결론은 이겁니다." in out
+    assert "전문가는 아닙니다" not in out
+    assert out.endswith(CLOSING_RITUAL)
+
+
+def test_ensure_closing_keeps_body_sentence_on_signoff_line():
+    out = ensure_closing(BODY + "\n이번 주에 꼭 확인해보세요. 감사합니다.")
+    assert "이번 주에 꼭 확인해보세요." in out
+    assert out.endswith(CLOSING_RITUAL)

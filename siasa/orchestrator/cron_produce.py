@@ -22,6 +22,7 @@ from topic_queue import pop_next, mark, bump_attempts  # noqa: E402
 # 문자열로 일시/영구를 분류하지 않는다 — 콘텐츠 실패는 드물어 헛재시도가 저렴하고,
 # 오분류로 인한 주제 영구 유실(stranding)을 피한다.
 MAX_ATTEMPTS = 3
+_VALID_TYPES = ("A", "B", "C")   # 대본 타입(생활 팩트·가계 데이터·사회현상 해설)
 
 QUEUE_PATH = f"{HERMES_HOME}/db/topics/queue.jsonl"
 LOCK_PATH = f"{HERMES_HOME}/workspace/.produce.lock"
@@ -71,7 +72,9 @@ def run_once(
             return None                               # 빈 큐 → silent
         ws = str(Path(workspace_base) / _slug(topic["topic"]))
         try:
-            rep = produce_runner(topic["topic"], ws, topic.get("type") or "C")
+            raw_type = topic.get("type")
+            script_type = raw_type if raw_type in _VALID_TYPES else "C"   # 잘못된 값이면 C로 대체
+            rep = produce_runner(topic["topic"], ws, script_type)
         except Exception:
             attempts = bump_attempts(topic["id"], queue_path)
             # 상한 전이면 pending 재큐(다음 tick 재시도), 초과면 error. 실패는 그대로 전파(stderr 가시성).
