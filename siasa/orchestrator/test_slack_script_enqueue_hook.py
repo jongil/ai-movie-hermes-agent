@@ -8,6 +8,7 @@ process_payload는 순수함수: payload(dict) + add_topic(stub) → stdout 문�
 넣었다(리뷰 2회: "대본 하나 써줘"→"하나", "오늘 대본 작성해줘"→"오늘").
 """
 import json
+import time
 
 import pytest
 
@@ -58,7 +59,9 @@ def _is_ask(out):
     ("「금리 인하」 대본 작성 부탁드립니다", "금리 인하"),
     ("‘부동산 PF’ 대본 써 줘", "부동산 PF"),
     ("“전세사기 특별법” 대본 써줄 수 있나요?", "전세사기 특별법"),
-    ("대본 써줘 \"A\" 그리고 \"부동산 PF\"", "부동산 PF"),  # 짝 맞는 첫 유효 따옴표
+    ("\"A\" 그리고 \"부동산 PF\" 대본 써줘", "부동산 PF"),  # 짝 맞는 첫 유효 따옴표
+    ("“전세사기 특별법” 대본 써줘요", "전세사기 특별법"),
+    ("“전세사기 특별법” 대본 써줄래?", "전세사기 특별법"),
 ])
 def test_quoted_topic_request_enqueues(msg, topic):
     rec = _Recorder()
@@ -118,19 +121,18 @@ def test_history_uses_most_recent_user_quote():
     "대본 작성해 주세요",
     "대본 좀 써 주세요",
     "전세사기 대챈 대본 써줘",            # 따옴표 없는 주제는 되묻는다
-    "대본 써줘 전세사기 관련",
     "전세사기 특별법으로 대본 작성 부탁드립니다",
     # 2차 리뷰가 찾은 엉뚱한 주제 등록 사례
     "대본 하나 써줘",
     "새 대본 하나 써줘",
     "대본 한 편 만들어 주세요",
     "오늘 대본 작성해줘",
-    "금리 인하 대본 써줘 급하게",
     "대본 써줘 ㅋㅋ",
-    "대본 써줘 \"A\" 그리고 \"B\"",          # 2자 미만 따옴표만 있음
+    "\"A\" 그리고 \"B\" 대본 써줘",          # 2자 미만 따옴표만 있음
+    "“A 아니고 “B” 대본 써줘",                # 따옴표가 섞인 후보는 주제가 아니다
+    "“대본 써줘” 대본 써줘",                  # 요청 문구 자체를 주제로 쓰지 않는다
     "대본 썼어? 다시 써줘",
     "대본 쓰고 있어? 써줘",
-    "대본 만들어줘 토픽: 부동산",
 ])
 def test_request_without_quoted_topic_asks_not_enqueue(msg):
     rec = _Recorder()
@@ -178,6 +180,20 @@ def test_non_anaphoric_request_ignores_history_quote():
     "대본 쓰지 말고 기다려줘",
     "대본 만들지 마",
     "[시스템] 사용자의 대본 생성요청을 제작 큐에 등록함(id=4, 주제: 전세사기)",
+    # 3차 리뷰: 요청 어미 뒤에 다른 말이 붙으면(전언·과거·취소·대체) 요청이 아니다
+    "“전세사기” 대본 써 달라고 했는데 왜 안돼?",
+    "“전세사기” 대본 써달라고 한 거 어떻게 됐어요?",
+    "\"대본 써줘\"라고 말하면 돼?",
+    "(예: “전세사기 특별법” 대본 써줘) 이렇게 안내받았어요",
+    "“전세사기” 대본 써줘라고 하면 되나요",
+    "아까 “X주제” 대본 써줘라고 했는데 취소할게요",
+    "“전세사기” 대본 써줘 취소해줘",
+    "“전세사기” 대본 써줘 말고 요약해줘",
+    "“전세사기” 대본 써줘. 아 취소",
+    "대본 써줘 전세사기 관련",
+    "금리 인하 대본 써줘 급하게",
+    "대본 써줘 \"A\" 그리고 \"부동산 PF\"",
+    "대본 만들어줘 토픽: 부동산",
 ])
 def test_non_generation_is_noop(msg):
     rec = _Recorder()
@@ -243,3 +259,43 @@ def test_malformed_payload_is_noop():
 def test_missing_user_message_is_noop():
     rec = _Recorder()
     assert process_payload(_payload(None), rec) == "" and rec.calls == []
+
+
+# --- 3차 리뷰 보강 ---
+
+def test_history_skips_correction_and_review_messages():
+    # 지시어 요청은 정정·검토 메시지의 따옴표를 주제로 쓰지 않는다
+    rec = _Recorder()
+    cur = "그 주제로 대본 써줘"
+    hist = _thread("“A주제” 대본 써줘", "다른 얘기 “C주제” 검토해줘",
+                   "“B주제” 틀렸어요 “D주제”는 아닙니다", cur)
+    process_payload(_payload(_REPLY + cur, is_first_turn=False, conversation_history=hist), rec)
+    assert _topics(rec) == ["A주제"]
+
+
+def test_long_unclosed_quote_input_is_fast_noop():
+    # 닫히지 않은 따옴표가 많은 긴 붙여넣기에서 훅이 멈추면 안 된다
+    rec = _Recorder()
+    msg = "“a" * 50000 + " 대본 써줘"
+    start = time.perf_counter()
+    out = process_payload(_payload(msg), rec)
+    assert time.perf_counter() - start < 1.0
+    assert out == "" and rec.calls == []
+
+
+def test_long_history_message_is_fast():
+    rec = _Recorder()
+    cur = "지금까지 내용으로 대본 써줘"
+    hist = [{"role": "user", "content": "“a" * 50000},
+            {"role": "assistant", "content": "네"},
+            {"role": "user", "content": cur}]
+    start = time.perf_counter()
+    process_payload(_payload(cur, is_first_turn=False, conversation_history=hist), rec)
+    assert time.perf_counter() - start < 1.0
+    assert rec.calls == []
+
+
+@pytest.mark.parametrize("bad", [123, ["“전세사기” 대본 써줘"], {"a": 1}])
+def test_non_string_user_message_is_noop(bad):
+    rec = _Recorder()
+    assert process_payload(_payload(bad), rec) == "" and rec.calls == []

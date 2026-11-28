@@ -36,19 +36,29 @@ _REPLY_PREFIX = re.compile(r'^\s*\[Replying to:\s*(?:"[^"]*"|[^\]]*)\]\s*')
 _SENDER = re.compile(r"^\s*\[[^\]]*\]\s*")
 _CONSULT = re.compile(r"(어때|어떨까|어떻게\s*생각|괜찮|추천|의견|방향|조언|좋을까|좋을지)")
 _HAS_SCRIPT = re.compile(r"대본")
-# 명시적 요청형만 인정: 생성동사 + 요청어미가 붙어 있어야 한다.
-# "작성이 가능한가요?", "다 만들어졌어?", "확인 부탁"(생성동사 없음)은 제외된다.
-_REQUEST_PHRASE = (
-    r"(써|쓰|작성|제작|만들어)\s*(해\s*)?"
-    r"(줘|주세요|주십시오|주실래|줄래|줄\s*수\s*있\S*|줄\s*수|달라|부탁\S*)"
-)
-_REQUEST = re.compile(_REQUEST_PHRASE)
-# 부정형("쓰지 마세요", "만들지 말고", "안 써줘도 돼")과 의무형("써줘야 하는데")은 생성요청이 아니다.
+# 명시적 요청형만 인정: 생성동사 + 요청어미가 **문장 끝**에 와야 한다.
+# "작성이 가능한가요?", "확인 부탁"(생성동사 없음)은 물론, 요청 어미 뒤에 말이 더 붙는
+# 전언·과거·취소("써달라고 한 거 어떻게 됐어요?", "써줘라고 하면 되나요", "써줘 취소해줘")도 제외된다.
+_VERB = r"(써|쓰|작성|제작|만들어)\s*(해\s*)?"
+_END_REQ = r"(줘|주세요|주십시오|주라|달라|부탁\S*)"
+# 물음표로 끝나도 요청인 공손형("써줄래?", "써줄 수 있나요?")
+_END_ASK = r"(줄래|주실래|주시겠어요|주시겠습니까|줄\s*수\s*있\S*|주실\s*수\s*있\S*)"
+_TAIL = r"\s*요?[\s.!~ㅋㅎㅠㅜ^]*$"
+_FINAL_REQ = re.compile(_VERB + "(" + _END_REQ + "|" + _END_ASK + ")" + _TAIL)
+_FINAL_ASK = re.compile(_VERB + _END_ASK + _TAIL)
+_ANY_REQ = re.compile(_VERB + "(" + _END_REQ + "|" + _END_ASK + ")")
+_SENTENCES = re.compile(r"[^.!?\n]+[.!?]*")
+# 부정형("쓰지 마세요", "만들지 말고", "안 써줘도 돼"), 의무형("써줘야 하는데"), 취소·대체("취소", "그만", "말고")
 _NEGATION = re.compile(
     r"(쓰|써|만들|작성|제작)\S*지\s*(마|말|않)"
     r"|안\s*(써|쓰|만들|작성|제작)"
     r"|(써|만들어|작성해|제작해)\s*(줘|주)(도|야)"
+    r"|취소|그만|말고"
 )
+# 지시어 요청이 앞 대화에서 주제를 가져올 때 건너뛸 메시지(정정·검토·취소)
+_HISTORY_SKIP = re.compile(r"(아니|틀렸|틀린|말고|취소|그만|검토|수정|확인)")
+# 긴 붙여넣기는 요청이 아니다. 정규식 비용 상한 역할도 한다.
+_MAX_MSG_LEN = 2000
 # 앞 대화를 가리키는 요청: 메시지 자체엔 주제가 없다. ("다시"는 주제를 가리키지 않아 제외)
 _ANAPHORA = re.compile(
     r"(지금까지|해당|앞서|앞의|위에서|위\s*내용|위\s*정보|이\s*내용|그\s*내용|이\s*정보|그\s*정보|"
@@ -69,24 +79,47 @@ def _nfc(s: str) -> str:
     return unicodedata.normalize("NFC", s or "").strip()
 
 
-def _strip_sender(msg: str | None) -> str:
-    text = _REPLY_PREFIX.sub("", _nfc(msg or ""))
+def _strip_sender(msg) -> str:
+    if not isinstance(msg, str):
+        return ""
+    text = _REPLY_PREFIX.sub("", _nfc(msg))
     return _SENDER.sub("", text).strip()
+
+
+def _has_final_request(msg: str) -> bool:
+    """어느 한 문장이라도 요청 어미로 끝나면 True."""
+    for m in _SENTENCES.finditer(msg):
+        sent = m.group(0).strip()
+        if sent.endswith("?"):
+            if _FINAL_ASK.search(sent.rstrip("? ")):
+                return True
+        elif _FINAL_REQ.search(sent):
+            return True
+    return False
 
 
 def _is_generation(msg: str) -> bool:
     if _CONSULT.search(msg) or _NEGATION.search(msg):
-        return False  # 상담성은 디렉터 chat에 맡김, 부정형은 요청이 아님
-    return bool(_HAS_SCRIPT.search(msg) and _REQUEST.search(msg))
+        return False  # 상담성은 디렉터 chat에 맡김, 부정형·취소는 요청이 아님
+    return bool(_HAS_SCRIPT.search(msg) and _has_final_request(msg))
 
 
 def _quoted(msg: str) -> str:
     """짝이 맞는 첫 따옴표 주제(너무 짧은 건 건너뛴다)."""
     for m in _QUOTED.finditer(msg):
         text = next((g for g in m.groups() if g is not None), "").strip()
-        if _MIN_TOPIC_LEN <= len(text) <= _MAX_TOPIC_LEN:
+        if _is_topic_like(text):
             return text
     return ""
+
+
+def _is_topic_like(text: str) -> bool:
+    """길이 범위 안이고, 따옴표·요청 문구("대본 써줘" 자체)가 섞이지 않은 것만 주제로 본다."""
+    if not (_MIN_TOPIC_LEN <= len(text) <= _MAX_TOPIC_LEN):
+        return False
+    if any(q in text for q in "“”\"‘’「」『』"):
+        return False
+    return not (_HAS_SCRIPT.search(text) or _ANY_REQ.search(text))
 
 
 def _content_text(content) -> str:
@@ -106,8 +139,10 @@ def _topic_from_history(history, current: str) -> str:
         if not isinstance(item, dict) or item.get("role") != "user":
             continue
         text = _strip_sender(_content_text(item.get("content")))
-        if not text or text == current:
+        if not text or text == current or len(text) > _MAX_MSG_LEN:
             continue
+        if _HISTORY_SKIP.search(text):
+            continue  # 정정·검토·취소 메시지의 따옴표는 주제가 아니다
         topic = _quoted(text)
         if topic:
             return topic
@@ -172,7 +207,7 @@ def process_payload(payload, add_topic: AddTopic, load_queue: LoadQueue | None =
     if not isinstance(extra, dict):
         extra = payload if isinstance(payload, dict) else {}
     msg = _strip_sender(extra.get("user_message"))
-    if not msg or not _is_generation(msg):
+    if not msg or len(msg) > _MAX_MSG_LEN or not _is_generation(msg):
         return ""
     topic = _resolve_topic(msg, extra.get("conversation_history"))
     if not topic:
