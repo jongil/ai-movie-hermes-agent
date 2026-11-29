@@ -25,10 +25,13 @@ GEN_TIMEOUT = 4200   # 대본 생성(GPU LoRA, WRITER_LEASE 흡수)
 SEO_TIMEOUT = 600
 
 
-def _gen_via_call_writer(topic: str, out_path: str) -> None:
-    """call_writer.py 직접 실행(결정론). writer .env(ASB_API_KEY) source. injection-safe 인자전달."""
-    script = 'set -a; . "$1" 2>/dev/null; set +a; exec python3 "$2" "$3" "$4"'
-    subprocess.run(["bash", "-c", script, "_", WRITER_ENV, CALL_WRITER, topic, out_path],
+def _gen_via_call_writer(topic: str, out_path: str, script_type: str = "C") -> None:
+    """call_writer.py 직접 실행(결정론). writer .env(ASB_API_KEY) source. injection-safe 인자전달.
+
+    script_type(A/B/C)은 call_writer가 validate.py 진단(타입별 문장 길이)에 쓴다.
+    """
+    script = 'set -a; . "$1" 2>/dev/null; set +a; exec python3 "$2" "$3" "$4" --type "$5"'
+    subprocess.run(["bash", "-c", script, "_", WRITER_ENV, CALL_WRITER, topic, out_path, script_type],
                    check=True, timeout=GEN_TIMEOUT)
 
 
@@ -46,9 +49,12 @@ def produce_episode(
     workspace: str,
     gen_runner: Callable[[str, str], None] | None = None,
     seo_runner: Callable[[str], str] | None = None,
+    script_type: str = "C",
 ) -> dict:
     """1편 제작 번들 + 검수 리포트 산출. 결정론 시퀀스, 반환=구조적 종료."""
-    gen_runner = gen_runner or _gen_via_call_writer
+    if gen_runner is None:
+        def gen_runner(t: str, p: str) -> None:
+            _gen_via_call_writer(t, p, script_type)
     seo_runner = seo_runner or _seo_via_chat
 
     ws = Path(workspace)
@@ -66,6 +72,7 @@ def produce_episode(
 
     bundle = {                                                 # 4. 번들
         "topic": topic,
+        "script_type": script_type,
         "script_path": str(script_path),
         "review_path": str(review_path),
         "script_chars": len(script),
@@ -93,13 +100,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="디렉터 E2E 제작 파이프")
     ap.add_argument("--topic", required=True, help="대본 주제(앵글 포함 권장)")
     ap.add_argument("--workspace", default=None, help="출력 워크스페이스(기본 $SIASA_OUT_DIR/슬러그)")
+    ap.add_argument("--type", default="C", choices=("A", "B", "C"),
+                    help="대본 타입(A 생활 팩트 / B 가계 데이터 / C 사회현상 해설)")
     return ap.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = _parse_args()
     ws = args.workspace or _default_workspace(args.topic)
-    rep = produce_episode(args.topic, ws)
+    rep = produce_episode(args.topic, ws, script_type=args.type)
     print(f"\n=== 제작 번들: {rep['bundle_path']} ===")
     print(f"대본 {rep['script_chars']}자 · verdict={rep['verdict']}(디렉터 go/no-go 필요)")
     print(f"\n--- 검수 리포트(.review) ---\n{rep['review'][:2000]}")

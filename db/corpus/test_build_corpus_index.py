@@ -77,8 +77,19 @@ def test_build_index_filters_nonpublishable(tmp_path, monkeypatch):
         day = tmp_path / d
         day.mkdir()
         (day / "대본.txt").write_text(f"{d} 본문. 끝.", encoding="utf-8")
-    monkeypatch.setattr(bci, "is_publishable", lambda t: "2026-03" not in t)
+    monkeypatch.setattr(bci, "is_publishable", lambda t, **kw: "2026-03" not in t)
     recs = build_index(str(tmp_path / "2026-*" / "대본.txt"))
     dates = [r["date"] for r in recs]
     assert dates == ["2026-05-01", "2026-05-02"]      # 정렬 + 구포맷(03월) 제외
     assert all(r["type"] == "C" for r in recs)
+
+
+def test_build_index_keeps_legacy_closing_corpus(tmp_path):
+    # 과거 발행본(임한수 시기 옛 클로징)은 새 클로징이 없어도 인덱스에 남아야 한다
+    from pathlib import Path
+    fixture = Path(bci.__file__).resolve().parents[2] / "siasa" / "writer" / "fixture_good.txt"
+    day = tmp_path / "2026-05-03"
+    day.mkdir()
+    (day / "대본.txt").write_text(fixture.read_text(encoding="utf-8"), encoding="utf-8")
+    recs = build_index(str(tmp_path / "2026-*" / "대본.txt"))
+    assert [r["date"] for r in recs] == ["2026-05-03"]

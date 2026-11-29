@@ -22,6 +22,7 @@ from topic_queue import pop_next, mark, bump_attempts  # noqa: E402
 # 문자열로 일시/영구를 분류하지 않는다 — 콘텐츠 실패는 드물어 헛재시도가 저렴하고,
 # 오분류로 인한 주제 영구 유실(stranding)을 피한다.
 MAX_ATTEMPTS = 3
+_VALID_TYPES = ("A", "B", "C")   # 대본 타입(생활 팩트·가계 데이터·사회현상 해설)
 
 QUEUE_PATH = f"{HERMES_HOME}/db/topics/queue.jsonl"
 LOCK_PATH = f"{HERMES_HOME}/workspace/.produce.lock"
@@ -50,16 +51,16 @@ def _slug(topic: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in topic)[:40] or "episode"
 
 
-def _default_produce(topic: str, workspace: str) -> dict:
+def _default_produce(topic: str, workspace: str, script_type: str = "C") -> dict:
     from produce_episode import produce_episode
-    return produce_episode(topic, workspace)
+    return produce_episode(topic, workspace, script_type=script_type)
 
 
 def run_once(
     queue_path: str = QUEUE_PATH,
     lock_path: str = LOCK_PATH,
     workspace_base: str = WORKSPACE_BASE,
-    produce_runner: Callable[[str, str], dict] | None = None,
+    produce_runner: Callable[[str, str, str], dict] | None = None,
 ) -> str | None:
     """1 tick = 최대 1편. 락 점유/빈 큐면 None(silent). 성공 메시지 반환, 실패 예외."""
     produce_runner = produce_runner or _default_produce
@@ -71,7 +72,9 @@ def run_once(
             return None                               # 빈 큐 → silent
         ws = str(Path(workspace_base) / _slug(topic["topic"]))
         try:
-            rep = produce_runner(topic["topic"], ws)
+            raw_type = topic.get("type")
+            script_type = raw_type if raw_type in _VALID_TYPES else "C"   # 잘못된 값이면 C로 대체
+            rep = produce_runner(topic["topic"], ws, script_type)
         except Exception:
             attempts = bump_attempts(topic["id"], queue_path)
             # 상한 전이면 pending 재큐(다음 tick 재시도), 초과면 error. 실패는 그대로 전파(stderr 가시성).

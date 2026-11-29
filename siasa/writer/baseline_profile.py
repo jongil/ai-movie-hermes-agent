@@ -1,6 +1,6 @@
 """현행 발행본 39편 스타일 분포 → baseline_profile.json 동결(품질 게이트 A/B 기준).
 
-베이스라인 = is_publishable 통과편(현행 컨벤션 2026-04-13~). 구포맷 자동 제외.
+베이스라인 = is_publishable(closing=LEGACY_CLOSING) 통과편(임한수 시기 컨벤션 2026-04-13~). 구포맷 자동 제외.
 재현: python3 baseline_profile.py [코퍼스_glob]
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from quality_gate import extract_style_features
-from script_guard import is_publishable
+from script_guard import LEGACY_CLOSING, is_publishable
 
 DEFAULT_GLOB = "/Users/gdash/docs/경제베테랑-youtube/2026-*/대본.txt"
 PROFILE_FEATURES = ("chars", "n_sent", "avg_slen", "max_slen", "n_para", "n_num", "num_per_1k")
@@ -32,7 +32,7 @@ def _pct(sorted_vals: list[float], q: float) -> float:
 
 def build_profile(corpus_glob: str = DEFAULT_GLOB) -> dict:
     files = [f for f in sorted(glob.glob(corpus_glob))
-             if is_publishable(Path(f).read_text(encoding="utf-8"))]
+             if is_publishable(Path(f).read_text(encoding="utf-8"), closing=LEGACY_CLOSING)]
     feats = [extract_style_features(Path(f).read_text(encoding="utf-8")) for f in files]
     out: dict = {"n_samples": len(files), "features": {}}
     for key in PROFILE_FEATURES:

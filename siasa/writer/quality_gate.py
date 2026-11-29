@@ -19,13 +19,13 @@ from pathlib import Path
 from typing import Any
 
 from numeric_gate import extract_numeric_claims, split_sentences
-from script_guard import CLOSING, CLOSING_PENULT
+from script_guard import CLOSING, CLOSING_PENULT, LEGACY_CLOSING, LEGACY_PENULT
 
 # 플래그 대상(편차 시 deviation) vs surface(정보 표면화만)
 FLAG_FEATURES = ("avg_slen", "max_slen")
 SURFACE_FEATURES = ("num_per_1k", "n_para", "chars")
 
-# REFERENCE_writing_system.md §금지 — 신뢰도 저하/가르치는 톤 표현
+# REFERENCE_writing_system.md §금지 — 신뢰도 저하/가르치는 톤 표현 + 대본 안 면책 문구(2026-11-29 설명란 이동)
 BLOCKLIST = (
     "전문가는 아닙니다",
     "전문가가 아닙니다",
@@ -34,15 +34,14 @@ BLOCKLIST = (
     "긴장됩니다",
     "주의할 점도 같이 말씀드립니다",
     "알려드리겠습니다",
+    "밝혀둡니다",
+    # 옛 화자 흔적: 가드가 꼬리에서 못 지운 잔존 표면화("임한수 의원" 같은 본문 고유명사도 걸릴 수 있음)
+    "임한수",
+    "찾아뵙겠",
 )
 
 _PARA_SPLIT = re.compile(r"\n\s*\n")
 _DEFAULT_PROFILE = Path(__file__).with_name("baseline_profile.json")
-
-# 클로징 면책 제외 윈도(penult 직전 N자). 실측 캘리브레이션: 의식 면책 "전문가는 아닙니다"는
-# penult로부터 62~83자에 일정하게 위치, 본문 위반은 343자 이상 → 200자가 클린 분리(83<200<343).
-# 트레이드오프: 마지막 200자(클로징 구역)의 신뢰도저하는 의식으로 간주(사람이 클로징은 어차피 정독).
-_DISCLAIMER_WINDOW = 200
 
 
 def extract_style_features(text: str) -> dict[str, Any]:
@@ -108,28 +107,15 @@ def surface_metrics(features: dict[str, Any], profile: dict[str, Any]) -> list[d
     return out
 
 
-def _disclaimer_zone_start(text: str) -> int:
-    """클로징 면책 구역 시작 오프셋 — penult로부터 _DISCLAIMER_WINDOW 이내는 의식 면책으로 간주.
-
-    실측: 표준 의식 면책("전문가는 아닙니다")은 penult 62~83자 앞에 일정하게 위치(22/39편).
-    본문 위반(2026-05-23/26)은 343자 이상 앞 → 거리로 클린 분리. penult 미존재 시 fail-open.
-    """
-    anchor = text.find(CLOSING_PENULT)
-    if anchor == -1:
-        anchor = text.find(CLOSING)
-    if anchor == -1:
-        return len(text) + 1                  # 제외 구역 없음(본문 전수 검사)
-    return anchor - _DISCLAIMER_WINDOW
-
-
 def blocklist_violations(text: str) -> list[dict[str, Any]]:
-    """신뢰도저하/금지표현 hit — 클로징 면책 구역 제외(경험적 확정)."""
-    zone = _disclaimer_zone_start(text)
+    """신뢰도저하/금지표현 hit — 본문 전수 검사.
+
+    임한수 시기에는 클로징 직전 "전문가는 아닙니다"를 의식 면책으로 예외 처리했지만,
+    새 지침(2026-11-29)은 대본 안 면책을 두지 않으므로 예외 구역이 없다.
+    """
     hits: list[dict[str, Any]] = []
     for phrase in BLOCKLIST:
         for m in re.finditer(re.escape(phrase), text):
-            if m.start() >= zone:              # 면책/클로징 구역은 정당 → 스킵
-                continue
             ctx = text[max(0, m.start() - 25): m.start() + len(phrase) + 15]
             hits.append({
                 "phrase": phrase,
@@ -141,11 +127,12 @@ def blocklist_violations(text: str) -> list[dict[str, Any]]:
 
 
 def closing_check(text: str) -> dict[str, Any]:
-    """클로징 의식 정확성(script_guard 상수와 정합)."""
+    """클로징 의식 정확성(script_guard 상수와 정합). 옛 임한수 의식이 남아 있으면 불합격."""
     has_closing = CLOSING in text
     has_penult = CLOSING_PENULT in text
-    return {"has_closing": has_closing, "has_penult": has_penult,
-            "ok": has_closing and has_penult}
+    has_legacy = LEGACY_CLOSING in text or LEGACY_PENULT in text
+    return {"has_closing": has_closing, "has_penult": has_penult, "has_legacy": has_legacy,
+            "ok": has_closing and has_penult and not has_legacy}
 
 
 def load_baseline_profile(path: str | Path | None = None) -> dict[str, Any]:
