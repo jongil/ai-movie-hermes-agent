@@ -71,3 +71,7 @@ workspace/
 siasa/adapters/
 qlora_out/
 unsloth_compiled_cache/
+
+# 뉴스 수집 런타임 데이터 (db/news)
+db/news/articles.jsonl
+db/news/.articles.jsonl.*.tmp
