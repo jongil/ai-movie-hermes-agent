@@ -140,3 +140,9 @@ def test_parse_feed_skips_item_with_malformed_link_but_keeps_others():
 def test_parse_date_without_timezone_is_treated_as_kst():
     assert parse_date("2026-11-29") == "2026-11-28T15:00:00+00:00"
     assert parse_date("Sun, 29 Nov 2026 10:00:00 KST") == "2026-11-29T01:00:00+00:00"
+
+
+def test_parse_date_out_of_range_is_none_not_overflow():
+    # 0001년 +09:00은 UTC로 바꾸면 0년 → OverflowError. 소스 전체가 아니라 날짜만 버린다.
+    # (RFC 2822 '0001'은 email.utils가 2001년으로 해석하므로 ISO만 검사한다)
+    assert parse_date("0001-01-01T00:00:00+09:00") is None
