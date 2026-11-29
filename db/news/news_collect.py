@@ -3,7 +3,7 @@
 - robots.txt 준수(RFC 9309): 4xx = 허용, 5xx·접속 실패 = 보수적으로 불허.
 - 소스별 실패 격리: 어떤 예외든 그 소스만 errors에 남기고 나머지는 계속한다.
 - 같은 호스트 요청(robots 포함)은 HOST_INTERVAL_S 이상 간격.
-- 전체 데드라인(DEADLINE_S)을 넘기면 남은 소스를 건너뛰고 지금까지 모은 것을 저장한다(cron 120초 안).
+- 전체 데드라인(DEADLINE_S)을 넘기면 남은 소스를 건너뛰고 지금까지 모은 것을 저장한다(cron 스크립트 제한 3600초 안, 다이제스트 전체도 수 분 안에 끝나게).
 - 동시 실행은 flock으로 막는다: 잠금을 못 잡으면 아무것도 쓰지 않고 건너뛴다.
 
 CLI:
@@ -41,6 +41,8 @@ FETCH_TIMEOUT_S = 8
 MAX_FEED_BYTES = 5_000_000
 READ_CHUNK = 65_536
 READ_DEADLINE_S = 20     # 응답 하나를 다 읽는 데 쓰는 최대 시간(소켓 timeout은 연산 단위라 따로 둔다)
+READ_TIMEOUT_FACTOR = 2.5   # 읽기 마감 = min(READ_DEADLINE_S, timeout × 이 값): 짧은 timeout이면 읽기도 짧게
+MIN_REQUEST_TIMEOUT_S = 1.0
 HOST_INTERVAL_S = 1.0
 DEADLINE_S = 90
 RETENTION_DAYS = 14
@@ -82,7 +84,7 @@ def _read_body(resp, deadline: float) -> bytes:
 def http_get(url: str, timeout: float) -> tuple[int, bytes]:
     """기본 HTTP GET(stdlib). HTTP 오류 상태는 (status, b"")로, 접속·리다이렉트 거부·시간 초과는 OSError로."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    deadline = time.monotonic() + READ_DEADLINE_S
+    deadline = time.monotonic() + min(READ_DEADLINE_S, timeout * READ_TIMEOUT_FACTOR)
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             return resp.status, _read_body(resp, deadline)
@@ -191,7 +193,13 @@ def collect(sources: list[dict], get: HttpGet, now: str,
             deadline_s: float = DEADLINE_S) -> dict:
     """소스 전체 수집. {"articles": [...], "errors": {source_id: 사유}}."""
     start = clock()
-    get_t = throttled(get, sleep, clock)
+    throttled_get = throttled(get, sleep, clock)
+
+    def get_t(url: str, timeout: float) -> tuple[int, bytes]:
+        """요청 시간을 전체 데드라인의 남은 시간 안으로 묶는다(마지막 소스가 데드라인을 크게 넘지 않게)."""
+        remaining = deadline_s - (clock() - start)
+        return throttled_get(url, max(MIN_REQUEST_TIMEOUT_S, min(timeout, remaining)))
+
     robots = RobotsCache(get_t)
     articles: list[dict] = []
     errors: dict[str, str] = {}
