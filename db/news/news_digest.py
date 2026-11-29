@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -45,6 +46,7 @@ SEND_TIMEOUT_S = 60
 KST = timezone(timedelta(hours=9))
 _WEEKDAYS = "월화수목금토일"
 _MEDIA = re.compile(r"(media):", re.IGNORECASE)
+_URL_UNSAFE = re.compile(r"[\s|<>]")
 FOOTER = '대본으로 만들려면 제작 채널에서 `"주제" 대본 써줘`라고 요청해 주세요.'
 
 
@@ -78,7 +80,8 @@ def _kst_label(now: str) -> str:
 
 
 def _link(source: dict) -> str:
-    url = source["url"].replace("|", "%7C").replace(">", "%3E")
+    """슬랙 링크 `<url|이름>`. URL 안의 공백류·`|`·`<`·`>`는 퍼센트 인코딩(링크가 끊기거나 구분자로 읽히지 않게)."""
+    url = _URL_UNSAFE.sub(lambda m: quote(m.group(0), safe=""), source["url"])
     return f"<{url}|{slack_escape(source['name'])}>"
 
 
