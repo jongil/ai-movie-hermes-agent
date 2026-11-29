@@ -379,3 +379,60 @@ def test_legacy_variant_stripped_in_tail_zone(sentence):
     assert sentence not in out
     assert "이번 주에 고지서부터 확인해보세요." in out
     assert removed_tail_ritual(text) == [sentence]
+
+
+# ---------- 새 이름 사인오프: LoRA가 옛 사인오프 틀에 "이민수"를 넣는다(11-29 라이브 1편) ----------
+LIVE_TAIL_LINE = "나는 오늘도 내 자리에서 정보를 정리한다. 복잡한 세상, 제대로 읽어나가자. 나는 이민수였다."
+LIVE_BODY_LINE = ("복잡하게 생각하실 필요 없습니다. 오늘 밤, 혹은 이번 주말에 딱 세 가지만 확인해 보세요. "
+                  "이 세 가지만 알아도 다음 달 고지서가 두렵지 않게 됩니다.")
+
+
+def test_live_new_name_signoff_line_stripped_body_kept():
+    text = BODY + "\n\n" + LIVE_BODY_LINE + "\n\n" + LIVE_TAIL_LINE + "\n\n" + CLOSING_RITUAL
+    out = ensure_closing(text)
+    assert out == BODY + "\n\n" + LIVE_BODY_LINE + "\n\n" + CLOSING_RITUAL
+    assert removed_tail_ritual(text) == [
+        "나는 오늘도 내 자리에서 정보를 정리한다.",
+        "복잡한 세상, 제대로 읽어나가자.",
+        "나는 이민수였다.",
+    ]
+
+
+NEW_NAME_VARIANTS_TO_STRIP = [
+    "나는 이민수였다.",
+    "저는 이민수였습니다.",
+    "지금까지 이민수였습니다.",
+    "저는 이민수입니다.",
+    "나 이민수, 다음에도 좋은 이야기 들고 올게.",
+    "나는 오늘도 내 자리에서 정보를 정리한다.",
+    "저는 오늘도 제 자리에서 자료를 정리합니다.",
+    "복잡한 세상, 제대로 읽어나가자.",
+    "복잡한 세상, 같이 제대로 읽어나가요.",
+    "복잡한 세상, 함께 읽어가자.",
+]
+
+
+@pytest.mark.parametrize("sentence", NEW_NAME_VARIANTS_TO_STRIP)
+def test_new_name_variant_stripped_in_tail_zone(sentence):
+    text = BODY + "\n이번 주에 고지서부터 확인해보세요.\n" + sentence
+    out = ensure_closing(text)
+    assert sentence not in out
+    assert "이번 주에 고지서부터 확인해보세요." in out
+    assert removed_tail_ritual(text) == [sentence]
+
+
+NEW_NAME_BODY_SENTENCES = [
+    "저 이민수가 직접 고지서를 계산해봤습니다.",
+    "이민수 씨네 집은 관리비가 두 배가 됐습니다.",
+    "저는 오늘도 아이 교육비를 챙깁니다.",
+    "복잡한 세상, 우리 집 고지서부터 같이 읽어보세요.",
+    "나는 내 자리에서 할 일을 하겠다는 분이 많습니다.",
+]
+
+
+@pytest.mark.parametrize("sentence", NEW_NAME_BODY_SENTENCES)
+def test_new_name_body_sentence_survives_in_tail_zone(sentence):
+    text = BODY + "\n\n" + sentence + "\n그래서 대출 계획을 점검해보세요."
+    out = ensure_closing(text)
+    assert sentence in out
+    assert removed_tail_ritual(text) == []
