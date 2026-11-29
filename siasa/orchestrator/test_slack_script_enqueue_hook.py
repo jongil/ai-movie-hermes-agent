@@ -299,3 +299,15 @@ def test_long_history_message_is_fast():
 def test_non_string_user_message_is_noop(bad):
     rec = _Recorder()
     assert process_payload(_payload(bad), rec) == "" and rec.calls == []
+
+
+# --- 재측정(2026-11-29) 후속: 등록 직후 "제작이 시작됐다"는 거짓 보고 ---
+
+def test_enqueued_context_says_not_started_yet():
+    # 등록 직후 행은 pending(아직 시작 전)이다. 예전 문구 "백그라운드로 제작한다"를 디렉터가
+    # "제작 프로세스가 진행 중입니다", "공정에 들어갔습니다"로 옮겼다(재측정 I 시나리오 T3~T4).
+    out = process_payload(_payload("“금리 인하” 대본 써줘"), _Recorder())
+    ctx = json.loads(out)["context"]
+    assert "pending" in ctx and "아직 시작 전" in ctx and "15분" in ctx
+    assert "공정에 들어갔다" in ctx  # 금지 표현을 명시
+    assert "백그라운드로" not in ctx

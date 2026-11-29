@@ -205,3 +205,26 @@ def test_null_topic_is_not_shown_as_None(tmp_path):
     _write_queue(tmp_path, [{"id": 1, "topic": None, "status": "pending"}])
     ctx = sc.build_status_context(tmp_path)
     assert "None" not in ctx and "id=1" in ctx
+
+
+# --- 재측정(2026-11-29) 후속 ---
+
+@pytest.mark.parametrize("msg", [
+    "지금 제대로 되고 있는지 체크해줘",  # 실제 사고 대화의 5번째 메시지. 이전 정규식이 놓쳤다
+    "잘 돌아가고 있어?", "제작 상황 확인해줘", "그거 어떻게 돼?",
+])
+def test_followup_status_questions_detected(msg):
+    assert sc.is_status_question(msg)
+
+
+def test_pending_rows_get_not_started_warning(root):
+    # "진행해주세요"에 훅이 pending 정보를 줬는데도 "공정에 들어갔습니다"라고 답했다(2/5)
+    ctx = sc.build_status_context(root)
+    assert "id=5" in ctx
+    warn = next(line for line in ctx.splitlines() if line.startswith("주의:"))
+    assert "id=5" in warn and "아직 시작 전" in warn and "공정에 들어갔다" in warn
+
+
+def test_no_pending_warning_without_pending_rows(tmp_path):
+    _write_queue(tmp_path, [{"id": 1, "topic": "A주제", "status": "done"}])
+    assert "주의:" not in sc.build_status_context(tmp_path)
