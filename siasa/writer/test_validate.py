@@ -137,3 +137,29 @@ def test_cli_exit_code(tmp_path: Path):
     assert ok.returncode == 0, ok.stdout
     assert ng.returncode == 1
     assert "통과" in ok.stdout and "실패" in ng.stdout
+
+
+# ---------- 문단형 출력: LoRA는 한 줄에 여러 문장을 쓴다(11-29 라이브 1편) ----------
+def _paragraph_form(text: str) -> str:
+    """빈 줄로 나뉜 문단 안의 줄바꿈을 공백으로 합친다(클로징 2줄은 그대로)."""
+    body, _, closing = text.rpartition("\n\n" + PENULT)
+    paras = [" ".join(p.split("\n")) for p in body.split("\n\n")]
+    return "\n\n".join(paras) + "\n\n" + PENULT + closing
+
+
+def test_paragraph_form_has_same_metrics_as_line_form():
+    line_form = _script()
+    para_form = _paragraph_form(line_form)
+    assert para_form.count("\n") < line_form.count("\n")  # 정말 문단형인지
+    a, b = validate(line_form, "C"), validate(para_form, "C")
+    assert b["errors"] == a["errors"] == []
+    assert b["metrics"]["connect_ratio"] == a["metrics"]["connect_ratio"]
+    assert b["metrics"]["short_sentences"] == a["metrics"]["short_sentences"]
+    assert [row["n"] for row in b["paragraphs"]] == [row["n"] for row in a["paragraphs"]]
+
+
+def test_paragraph_form_sentence_limit_counts_sentences_not_lines():
+    # 짧은 문장 여러 개가 한 줄에 있어도 문장 길이 초과로 잡지 않는다
+    r = validate(_paragraph_form(_script()), "C")
+    assert not _has(r["errors"], "자 초과")
+    assert not _has(r["errors"], "연속")

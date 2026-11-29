@@ -60,8 +60,12 @@ def is_fact(s: str) -> bool:
     return bool(NUM_RE.search(s) or ORG_RE.search(s))
 
 
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
 def _sentences(par: str) -> list[str]:
-    return [ln.strip() for ln in par.split("\n") if ln.strip()]
+    """줄과 문장 끝(. ! ?)으로 나눈 문장 목록. LoRA는 한 줄에 여러 문장을 쓴다."""
+    return [s.strip() for ln in par.split("\n") for s in _SENT_SPLIT_RE.split(ln) if s.strip()]
 
 
 def _ending(s: str) -> str:
@@ -186,7 +190,7 @@ def validate(text: str, typ: str = "A", required: list[str] | tuple[str, ...] = 
     if len(lines) < 3:
         return {"ok": False, "errors": ["대본이 너무 짧음 (본문 + 클로징 2줄 필요)"], "warns": [],
                 "paragraphs": [], "questions": [], "metrics": {"chars": len(text)}}
-    body = lines[:-2]  # 클로징 제외
+    body = _sentences("\n".join(lines[:-2]))  # 클로징 제외, 문장 단위
     paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
 
     chars = _check_format(text, lines, body, typ, required, errors)
