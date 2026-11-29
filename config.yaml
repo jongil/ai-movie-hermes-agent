@@ -543,7 +543,7 @@ paste_collapse_char_threshold: 2000
 _config_version: 29
 max_tokens: 8192
 plugins:
-  enabled: []
+  enabled: [consult_guard]
 
 # ── Fallback Model ────────────────────────────────────────────────────
 # Automatic provider failover when primary is unavailable.
