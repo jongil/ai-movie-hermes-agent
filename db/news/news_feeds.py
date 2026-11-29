@@ -69,7 +69,10 @@ def parse_date(raw: str | None) -> str | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
-    return dt.astimezone(timezone.utc).isoformat()
+    try:
+        return dt.astimezone(timezone.utc).isoformat()
+    except OverflowError:                  # 0001-01-01+09:00 → UTC 0년: 날짜만 버린다
+        return None
 
 
 def _local(tag: str) -> str:

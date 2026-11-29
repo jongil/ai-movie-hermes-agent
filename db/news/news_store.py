@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -24,22 +24,26 @@ def _nfc(value):
     return value
 
 
-def _is_iso(value) -> bool:
+def _is_timestamp(value) -> bool:
+    """tz가 붙은 ISO 시각이고 UTC로 바꿀 수 있는지(0001년·naive 시각 거부)."""
     if not isinstance(value, str):
         return False
     try:
-        datetime.fromisoformat(value)
-    except ValueError:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            return False
+        dt.astimezone(timezone.utc)        # 0001-01-01+09:00 → UTC 0년이면 OverflowError
+    except (ValueError, OverflowError, OSError):
         return False
     return True
 
 
 def _validated(rec) -> dict | None:
-    """저장 레코드 형태 검사: dict + url·title 문자열 + fetched_at ISO. published가 깨졌으면 None으로."""
-    if not (isinstance(rec, dict) and isinstance(rec.get("url"), str) and isinstance(rec.get("title"), str)
-            and _is_iso(rec.get("fetched_at"))):
+    """저장 레코드 형태 검사: dict + id·url·title 문자열 + fetched_at 시각. published가 깨졌으면 None으로."""
+    if not (isinstance(rec, dict) and all(isinstance(rec.get(k), str) and rec[k] for k in ("id", "url", "title"))
+            and _is_timestamp(rec.get("fetched_at"))):
         return None
-    if rec.get("published") is not None and not _is_iso(rec["published"]):
+    if rec.get("published") is not None and not _is_timestamp(rec["published"]):
         return {**rec, "published": None}
     return rec
 

@@ -214,6 +214,30 @@ def test_run_skips_when_another_run_holds_the_lock(tmp_path):
     assert not store.exists()
 
 
+def test_collect_caps_request_timeout_by_remaining_deadline():
+    # PR #30 리뷰(LOW): 마지막 소스가 데드라인 직전에 시작해도 요청 시간이 남은 시간 안으로 묶인다.
+    t = {"now": 0.0}
+    timeouts = []
+
+    def get(url, timeout):
+        timeouts.append((url, timeout))
+        if url == "https://a.com/rss":
+            t["now"] = 87.0                  # a 수집이 끝나면 87초 경과
+        return (404, b"") if url.endswith("robots.txt") else (200, rss())
+
+    sources = [src("a", "https://a.com/rss"), src("b", "https://b.com/rss")]
+    nc.collect(sources, get, NOW, sleep=lambda s: None, clock=lambda: t["now"], deadline_s=90)
+    b_calls = [to for u, to in timeouts if u.startswith("https://b.com")]
+    assert b_calls and all(to <= 3.0 for to in b_calls)
+
+
+def test_http_get_read_deadline_follows_short_timeout(local_server):
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        nc.http_get(f"{local_server}/drip", 0.4)
+    assert time.monotonic() - t0 < 3.0
+
+
 # ---- 종단 ----
 
 def test_run_writes_store_dedupes_on_second_run_and_clusters(tmp_path):

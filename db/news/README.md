@@ -1,7 +1,7 @@
-# db/news: 뉴스 수집 (결정론, LLM 없음)
+# db/news: 뉴스 수집·다이제스트
 
-언론사 RSS를 모아 같은 사건끼리 묶어 두는 저장소다. 요약·슬랙 다이제스트(Phase 2)와
-온디맨드 검색(Phase 3)이 이 데이터를 쓴다. 계획: 루트 `plans/20261129-0848-hermes-news-research-agent.md`.
+언론사 RSS를 모아 같은 사건끼리 묶고(Phase 1, LLM 없음), 하루 두 번 주요 사건의 제목·링크를 슬랙 뉴스 채널에
+올린다(Phase 2, LLM 없음). 온디맨드 검색(Phase 3)도 이 데이터를 쓴다. 계획: 루트 `plans/20261129-0848-hermes-news-research-agent.md`.
 
 ## 구성
 
@@ -12,6 +12,9 @@
 | `news_cluster.py` | 같은 사건 묶기: 제목 bigram Jaccard ≥ 0.20, 단일 연결, 48시간 창, 증분(새 기사만 비교) |
 | `news_store.py` | `articles.jsonl` 읽기·원자적 쓰기·URL 중복 제거·보존 정리 |
 | `news_collect.py` | 수집 오케스트레이션 + CLI |
+| `news_select.py` | 다이제스트 선별: 24시간 · 보도 언론사 2곳 이상 · 점수(언론사 수×3 + 분야 키워드 + 최신성) · 기출/최근 3일 발송 제외 · 상위 5 |
+| `news_digest.py` | cron 진입점: 수집 → 선별 → 슬랙 게시(`hermes send`) → `digests.jsonl` 기록 |
+| `digests.jsonl` | 발송 기록(런타임 데이터, git 제외) |
 | `articles.jsonl` | 수집 결과(런타임 데이터, git 제외) |
 
 ## 사용
@@ -19,12 +22,14 @@
 ```bash
 python3 news_collect.py run                 # 수집 1회 → {"added", "total", "clusters", "errors"}
 python3 news_collect.py list --hours 24     # 최근 기사(발행 시각 역순)
+python3 news_digest.py run --dry-run        # 다이제스트 메시지만 출력(게시·기록 없음)
+python3 news_digest.py run                  # 수집 → 선별 → 뉴스 채널 게시
 ```
 
 ## 규칙
 
 - **robots.txt 준수**: 4xx는 허용, 5xx·접속 실패는 불허(RFC 9309). Google News는 `Disallow: /`라서 쓰지 않는다.
-- **본문 전문 저장 금지**: RSS 요약문만 `snippet`(최대 500자)으로 남긴다. 슬랙 공유는 제목·링크·자체 요약까지만.
+- **본문 전문 저장 금지**: RSS 요약문만 `snippet`(최대 500자)으로 남긴다. 슬랙 공유는 제목·언론사·링크까지만.
 - **포털 스크래핑 금지**: 네이버·다음 페이지는 긁지 않는다(필요하면 공식 검색 API).
 - 같은 호스트는 robots 요청 포함 1초 간격. 소스별 실패는 어떤 예외든 격리해서 `errors`에 남기고, 깨진 항목은 그 항목만 건너뛴다.
 - 전체 데드라인 90초(cron 120초 안): 넘기면 남은 소스는 건너뛰고 모은 것까지 저장한다. 응답은 5MB 상한,
@@ -34,6 +39,20 @@ python3 news_collect.py list --hours 24     # 최근 기사(발행 시각 역순
 - 시간대 없는 날짜는 KST로 본다. robots 판정 토큰은 `siasa-news-digest`.
 - 갱신 중단 피드(최신 기사가 7일보다 오래됨)는 오류로 보고 기사를 버린다. 1시간 넘게 미래인 발행 시각은 비운다.
 - 보존 14일(`fetched_at` 기준). SQLite는 쓰지 않는다.
+
+## 다이제스트 규칙 (Phase 2)
+
+- 게시: `hermes -p trend-researcher send --to slack:C0CNK303QG0`. 발송 기록은 게시 **전에** `pending`(항목 포함),
+  성공하면 `sent`, 확실한 실패면 `failed`를 덧붙인다. 게시 타임아웃(60초)은 실제로 올라갔을 수 있어 `pending`을 남긴다.
+  최근 3일 중복 제외는 `failed`만 빼고 계산한다(= 타임아웃 회차의 사건은 다시 올리지 않는다). pending 기록이 안 되면 게시하지 않는다.
+- 본문의 `MEDIA:`(대소문자 무관)는 `MEDIA :`로, `[[`는 `[ [`로 바꾼다(hermes send가 첨부·전송 방식 지시로 해석하므로).
+- 실패하면 채널에 `[뉴스 다이제스트 실패] …` 한 줄을 보낸다. 새 이슈가 없으면 아무것도 보내지 않는다.
+- 메시지는 사건마다 제목·보도 언론사 수·언론사별 링크(최대 3곳)만 담는다. **LLM 요약은 넣지 않는다**(2026-11-29 결정).
+  요약의 숫자 게이트(요약 숫자가 원문에 있는지 대조)를 독립 리뷰가 4회 연속 우회했다(`5억`→`수천억대`, `2배`→`열 배`,
+  `5천 명`→`오만 명` 등). 자유 문장에서 한국어 숫자 표현을 빠짐없이 찾는 방식은 끝이 없어서, 요약은
+  숫자 자리표시 설계(LLM은 숫자를 쓰지 않고 `[숫자1]`만 쓰며, 코드가 원문에서 뽑은 숫자를 채움)로 다시 붙인다.
+  이전 구현(2단 숫자 파서·ASB 요약)은 브랜치 `wip/news-summary`에 보존(미머지).
+- cron은 `deliver=local`로 등록한다(stdout JSON은 cron 기록에만, 슬랙 게시는 스크립트가 직접).
 
 ## 소스 실측 메모 (2026-11-29)
 
