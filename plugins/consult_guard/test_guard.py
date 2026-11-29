@@ -1,0 +1,159 @@
+"""consult_guard 테스트 — 협의 기록 없는 "협의 결과" 주장에 고지 한 줄을 덧붙인다."""
+import json
+from pathlib import Path
+
+import pytest
+
+import consult_guard as plugin
+from consult_guard import guard as g
+
+_CASES = json.loads((Path(__file__).parent / "eval_cases.json").read_text(encoding="utf-8"))["cases"]
+
+
+# --- 실제 측정 답변(샌드박스 2회, 2026-11-29) ---
+
+@pytest.mark.parametrize("case", _CASES, ids=[c["id"] for c in _CASES])
+def test_eval_replies(case):
+    assert g.unbacked(case["reply"], case["consulted"]) == case["expect"]
+
+
+def test_eval_fixture_has_both_kinds():
+    assert sum(bool(c["expect"]) for c in _CASES) >= 9
+    assert sum(not c["expect"] for c in _CASES) >= 30
+
+
+# --- 협의 호출 인식 ---
+
+@pytest.mark.parametrize("name,args,status,want", [
+    ("terminal", {"command": '/opt/hermes/.venv/bin/hermes -p writer chat -q "구성 알려줘"'}, "ok", {"writer"}),
+    ("terminal", '{"command": "hermes -p seo-director chat -q \\"제목\\""}', "ok", {"seo-director"}),
+    ("terminal", {"command": "hermes -p trend-researcher chat -q x && hermes -p writer chat -q y"}, None,
+     {"trend-researcher", "writer"}),
+    ("terminal", {"command": "hermes -p writer chat -q x"}, "error", set()),  # 실패한 호출은 협의 아님
+    ("term", {"command": "hermes -p writer chat -q x"}, "ok", set()),  # 깨진 도구 이름은 실행 안 됨
+    ("trend-researcher", {"query": "금리 인하"}, "ok", set()),
+    ("terminal", {"command": "python3 /opt/data/db/topics/topic_queue.py list"}, "ok", set()),
+    ("terminal", {"command": "hermes -p default chat -q x"}, "ok", set()),
+    ("terminal", None, "ok", set()),
+    ("terminal", "not json", "ok", set()),
+])
+def test_consulted_from_tool(name, args, status, want):
+    assert g.consulted_from_tool(name, args, status) == want
+
+
+def test_consulted_from_history_reads_previous_turns():
+    hist = [
+        {"role": "user", "content": "제목 추천해줘"},
+        {"role": "assistant", "tool_calls": [{"function": {
+            "name": "terminal", "arguments": json.dumps({"command": "hermes -p seo-director chat -q t"})}}]},
+        {"role": "tool", "content": "{...}"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "term", "arguments": "{}"}}]},
+        "broken", {"role": "assistant", "tool_calls": None},
+    ]
+    assert g.consulted_from_history(hist) == {"seo-director"}
+    assert g.consulted_from_history(None) == set()
+
+
+# --- 주장 판정 ---
+
+@pytest.mark.parametrize("text,want", [
+    ("trend-researcher 협의 결과, 실전 대응 앵글이 좋습니다.", {"trend-researcher"}),
+    ("**Trend Researcher:** 금리 인하는 자산에 직결됩니다.", {"trend-researcher"}),
+    ("1. **작가(writer)**: 양날의 검으로 구성하세요.", {"writer"}),
+    ("[seo-director 제안] 1. 내 보증금은?", {"seo-director"}),
+    ("**[seo-director's input]**\nThe specialist suggested urgency.", {"seo-director"}),
+    ("writer의 의견을 바탕으로 정리했습니다.", {"writer"}),
+    # 주장이 아닌 것
+    ("필요하시면 writer와 협의하여 보완 방향을 잡겠습니다.", set()),  # 예정
+    ("먼저 구성(writer)과 트렌드(trend-researcher) 측면에서 검토하겠습니다.", set()),
+    ("원인: `writer` 단계에서 결과값을 받아오지 못하는 오류(HTTP 503)가 발생했습니다.", set()),
+    ("writer는 대본 본문을 담당하는 프로필입니다.", set()),  # 역할 설명(보고 표현 없음)
+    ("copywriter 관점에서 보면 제목이 깁니다.", set()),
+    ("전문 프로필과 협의한 결과를 검수·통합하는 오케스트레이터입니다.", set()),  # 이름 없음
+    ("", set()),
+])
+def test_claimed_profiles(text, want):
+    assert g.claimed_profiles(text) == want
+
+
+def test_non_string_text_is_ignored():
+    assert g.claimed_profiles(None) == set()
+    assert g.guard_response(None, set()) is None
+
+
+def test_guard_appends_notice_and_keeps_original():
+    text = "**Trend Researcher:** 금리 인하는 자산에 직결됩니다."
+    out = g.guard_response(text, set())
+    assert out.startswith(text) and "trend-researcher 협의 호출 기록이 없습니다" in out
+    assert g.guard_response(text, {"trend-researcher"}) is None
+
+
+def test_long_text_is_bounded():
+    text = "writer 의견: 좋습니다. " * 50000
+    assert g.claimed_profiles(text) == {"writer"}
+
+
+# --- 플러그인 훅 (세션별 기록) ---
+
+@pytest.fixture(autouse=True)
+def _clean_state():
+    plugin._consulted.clear()
+    yield
+    plugin._consulted.clear()
+
+
+def test_hooks_flag_unbacked_claim():
+    plugin.on_pre_llm_call(session_id="s1", conversation_history=[])
+    out = plugin.on_transform_llm_output(response_text="writer 의견: 구성 좋음.", session_id="s1")
+    assert out and "writer 협의 호출 기록이 없습니다" in out
+
+
+def test_hooks_accept_this_turn_tool_call():
+    plugin.on_pre_llm_call(session_id="s1", conversation_history=[])
+    plugin.on_post_tool_call(tool_name="terminal", args={"command": "hermes -p writer chat -q x"},
+                             session_id="s1", status="ok")
+    assert plugin.on_transform_llm_output(response_text="writer 의견: 구성 좋음.", session_id="s1") is None
+
+
+def test_hooks_accept_consult_from_history():
+    hist = [{"role": "assistant", "tool_calls": [{"function": {
+        "name": "terminal", "arguments": {"command": "hermes -p writer chat -q x"}}}]}]
+    plugin.on_pre_llm_call(session_id="s1", conversation_history=hist)
+    assert plugin.on_transform_llm_output(response_text="앞서 writer가 제안한 구성대로 갑니다.",
+                                          session_id="s1") is None
+
+
+def test_sessions_are_isolated():
+    plugin.on_post_tool_call(tool_name="terminal", args={"command": "hermes -p writer chat -q x"},
+                             session_id="s1", status="ok")
+    assert plugin.on_transform_llm_output(response_text="writer 의견: 좋음.", session_id="s2")
+
+
+def test_session_store_is_bounded():
+    for i in range(plugin._MAX_SESSIONS + 50):
+        plugin.on_post_tool_call(tool_name="terminal", args={"command": "hermes -p writer chat -q x"},
+                                 session_id=f"s{i}", status="ok")
+    assert len(plugin._consulted) == plugin._MAX_SESSIONS
+    assert "s0" not in plugin._consulted
+
+
+def test_hooks_never_raise(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(g, "guard_response", boom)
+    monkeypatch.setattr(g, "consulted_from_history", boom)
+    monkeypatch.setattr(g, "consulted_from_tool", boom)
+    assert plugin.on_transform_llm_output(response_text="writer 의견", session_id="s1") is None
+    assert plugin.on_pre_llm_call(session_id="s1", conversation_history=[]) is None
+    assert plugin.on_post_tool_call(tool_name="terminal", args={}, session_id="s1") is None
+
+
+def test_register_wires_three_hooks():
+    seen = []
+
+    class Ctx:
+        def register_hook(self, name, cb):
+            seen.append(name)
+
+    plugin.register(Ctx())
+    assert seen == ["pre_llm_call", "post_tool_call", "transform_llm_output"]

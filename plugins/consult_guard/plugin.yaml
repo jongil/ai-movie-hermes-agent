@@ -1,0 +1,8 @@
+name: consult_guard
+version: 0.1.0
+description: "디렉터 답변이 협의 호출 기록 없이 writer/seo-director/trend-researcher 의견을 주장하면 답변 끝에 고지 한 줄을 덧붙인다."
+author: "gdash"
+hooks:
+  - pre_llm_call
+  - post_tool_call
+  - transform_llm_output
