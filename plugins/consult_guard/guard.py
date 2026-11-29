@@ -4,7 +4,8 @@
 "trend-researcher 협의 결과", "작가(writer) 의견"을 지어낸 답변이 상담 시나리오 5회 중 2회씩 나왔다.
 협의를 했는지는 모델이 아니라 도구 호출 기록으로 판정한다.
 
-- 협의 인정: 이름이 정확히 `terminal`인 도구로 `hermes -p <프로필> chat`을 실행해 성공한 경우.
+- 협의 인정: 이름이 정확히 `terminal`인 도구로 `hermes -p <프로필> chat`(또는 `-z`)을 실행해
+  성공한 경우.
   gemma4는 도구 이름을 `term`, `1834507025.terminal`처럼 깨뜨려 내는 일이 있는데, 그런 호출은
   실행되지 않으므로 협의로 치지 않는다.
 - 이전 턴 협의도 인정: "앞서 writer가 제안한 대로"처럼 되짚는 건 정상이라, 세션 history에 남은
@@ -24,9 +25,17 @@ PROFILES: dict[str, tuple[str, ...]] = {
     "seo-director": ("seo-director", "seo director", "seo 디렉터", "seo디렉터"),
     "trend-researcher": ("trend-researcher", "trend researcher", "트렌드 리서처", "트렌드리서처", "리서처"),
 }
-_CALL = re.compile(r"hermes\s+-p\s+(writer|seo-director|trend-researcher)\s+chat\b")
+_PROFILE_NAMES = "writer|seo-director|trend-researcher"
+# 한 명령 조각이 hermes로 시작해야 한다(앞에 VAR=값 허용). "echo hermes …", "grep 'hermes …'" 제외
+_HERMES_HEAD = re.compile(r"^\s*(?:\w+=\S*\s+)*(?:\S*/)?hermes(?=\s)(.*)$", re.S)
+_PROFILE_OPT = re.compile(rf"\s(?:-p|--profile)(?:\s+|=)[\"']?({_PROFILE_NAMES})[\"']?(?=\s|$)")
+_ASK_MODE = re.compile(r"\s(?:chat|-z|--oneshot)(?=\s|=|$)")  # 대화형 chat 또는 한 번 묻기(-z)
+_HELP = re.compile(r"\s(?:-h|--help)(?=\s|$)")
+_SEGMENT = re.compile(r"\s*(?:&&|\|\||[;|&\n])\s*")
 _REPORT = re.compile(r"(결과|따르면|의견|제안|분석|조언|답변|요약|진단|추천|협의|피드백|검토\s*내용|"
-                     r"input|suggest|recommend|opinion|analy|feedback|propos|advice|insight)", re.I)
+                     r"물어봤|물어본|알려준|알려줬|알려왔|말했|말하길|래요|라고\s*(?:했|합니다|하네요)|"
+                     r"input|suggest|recommend|opinion|analy|feedback|propos|advice|insight|"
+                     r"says|said|told|according\s+to)", re.I)
 _FUTURE = re.compile(r"(겠습니다|겠어요|겠다|할게요|볼게요|드릴게요|할까요|볼까요|예정)")
 # 오류 설명 속 언급("`writer` 단계에서 결과값을 받아오지 못함")은 협의 주장이 아니다
 _FAILURE = re.compile(r"(오류|실패|에러|error|503|받아오지|못했|못함|못하)", re.I)
@@ -59,11 +68,28 @@ def _command_of(args: Any) -> str:
     return ""
 
 
+def profiles_in_command(cmd: str) -> set[str]:
+    """셸 명령에서 `hermes [옵션] -p|--profile <프로필> … chat|-z|--oneshot` 조각의 프로필 집합.
+
+    옵션 순서는 자유("hermes --yolo -p writer chat", "-p=writer", "-p writer -z …").
+    """
+    found: set[str] = set()
+    for seg in _SEGMENT.split(cmd or ""):
+        head = _HERMES_HEAD.match(seg)
+        if not head:
+            continue
+        rest = head.group(1)
+        prof = _PROFILE_OPT.search(rest)
+        if prof and _ASK_MODE.search(rest) and not _HELP.search(rest):
+            found.add(prof.group(1))
+    return found
+
+
 def consulted_from_tool(tool_name: Any, args: Any, status: Any = "ok") -> set[str]:
     """post_tool_call 한 건에서 협의한 프로필 집합."""
     if tool_name != "terminal" or status not in (None, "", "ok"):
         return set()
-    return set(_CALL.findall(_command_of(args)))
+    return profiles_in_command(_command_of(args))
 
 
 def consulted_from_history(messages: Any) -> set[str]:

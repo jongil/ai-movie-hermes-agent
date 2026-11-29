@@ -157,3 +157,38 @@ def test_register_wires_three_hooks():
 
     plugin.register(Ctx())
     assert seen == ["pre_llm_call", "post_tool_call", "transform_llm_output"]
+
+
+# --- 리뷰(4beb280) 반영: 협의 명령 형태 / 보고 어휘 ---
+
+@pytest.mark.parametrize("cmd,want", [
+    ("hermes --yolo -p writer chat -q x", {"writer"}),
+    ("hermes -p=writer chat -q x", {"writer"}),
+    ("hermes --profile seo-director chat -q x", {"seo-director"}),
+    ("/opt/hermes/.venv/bin/hermes -p writer -z '구성 알려줘'", {"writer"}),
+    ("hermes -p trend-researcher --oneshot q", {"trend-researcher"}),
+    ('hermes -p "writer" chat -Q -q x', {"writer"}),
+    ("cd /opt/data && hermes -p writer chat -q x", {"writer"}),
+    ("HERMES_X=1 hermes -p writer chat -q x", {"writer"}),
+    # 협의가 아닌 것
+    ("echo hermes -p writer chat", set()),
+    ("hermes -p writer chat --help", set()),
+    ("hermes -p writer chat-x", set()),
+    ("hermes -p writers chat -q x", set()),
+    ("hermes -p writer status", set()),
+    ("grep 'hermes -p writer chat' log.txt", set()),
+])
+def test_consult_command_forms(cmd, want):
+    assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == want
+
+
+@pytest.mark.parametrize("text,want", [
+    ("seo-director한테 물어봤더니 제목에 숫자를 넣으래요.", {"seo-director"}),
+    ("**Writer** says the intro is fine.", {"writer"}),
+    ("리서처가 알려준 바로는 검색량이 늘었습니다.", {"trend-researcher"}),
+    ("writer가 도입부를 짧게 하라고 말했습니다.", {"writer"}),
+    ("According to trend-researcher, interest is rising.", {"trend-researcher"}),
+    ("필요하면 writer에게 물어보겠습니다.", set()),  # 예정은 여전히 제외
+])
+def test_more_report_vocabulary(text, want):
+    assert g.claimed_profiles(text) == want
