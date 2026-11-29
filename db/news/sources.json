@@ -1,0 +1,11 @@
+[
+  {"id": "yna_all", "name": "연합뉴스", "url": "https://www.yna.co.kr/rss/news.xml", "field": "종합", "leaning": "통신"},
+  {"id": "yna_economy", "name": "연합뉴스", "url": "https://www.yna.co.kr/rss/economy.xml", "field": "경제", "leaning": "통신"},
+  {"id": "donga_economy", "name": "동아일보", "url": "https://rss.donga.com/economy.xml", "field": "경제", "leaning": "보수"},
+  {"id": "chosun_economy", "name": "조선일보", "url": "https://www.chosun.com/arc/outboundfeeds/rss/category/economy/?outputType=xml", "field": "경제", "leaning": "보수"},
+  {"id": "khan_economy", "name": "경향신문", "url": "https://www.khan.co.kr/rss/rssdata/economy_news.xml", "field": "경제", "leaning": "진보"},
+  {"id": "hani_economy", "name": "한겨레", "url": "https://www.hani.co.kr/rss/economy/", "field": "경제", "leaning": "진보"},
+  {"id": "mk_economy", "name": "매일경제", "url": "https://www.mk.co.kr/rss/30100041/", "field": "경제", "leaning": "경제지"},
+  {"id": "hankyung_economy", "name": "한국경제", "url": "https://www.hankyung.com/feed/economy", "field": "경제", "leaning": "경제지"},
+  {"id": "sbs_economy", "name": "SBS", "url": "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=02", "field": "경제", "leaning": "방송"}
+]
