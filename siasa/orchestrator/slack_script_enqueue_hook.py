@@ -194,9 +194,10 @@ def _duplicate_ctx(rec: dict, topic: str) -> str:
 def _enqueued_ctx(rec: dict, topic: str) -> str:
     return _ctx(
         f"[시스템] 사용자의 대본 생성요청을 제작 큐에 등록함(id={rec.get('id')}, 주제: {topic}). "
-        f"cron 결정론 파이프가 백그라운드로 풀번들(분량 스캐폴딩+게이트)을 제작한다. "
-        f"사용자에게: 큐 등록 완료(id={rec.get('id')})와 산출물이 workspace/episodes/에 "
-        f"저장됨을 간단히 알려라. 본문 대본을 직접 쓰지 말 것.")
+        f"지금 상태는 pending(아직 시작 전)이고, 15분마다 도는 cron이 차례로 집어 가서 제작한다. "
+        f"사용자에게: 큐 등록 완료(id={rec.get('id')})와, 완료되면 산출물이 workspace/episodes/에 "
+        f"저장됨을 간단히 알려라. '제작이 시작됐다', '진행 중', '공정에 들어갔다'고 말하지 말 것. "
+        f"본문 대본을 직접 쓰지 말 것.")
 
 
 def process_payload(payload, add_topic: AddTopic, load_queue: LoadQueue | None = None) -> str:

@@ -19,7 +19,8 @@ _STATUS = re.compile(
     r"(진행|상태|현황|어디까지|얼마나|어느\s*정도|어디|위치|결과|파일|"
     r"됐|되었|졌|되가|되어\s*가|돼\s*가|나왔|나왓|끝났|완료|"
     r"이슈|문제|오류|에러|실패|큐|목록|"
-    r"잇|있나|언제|몇\s*개|남았|성공|올라|대기|끝나|완성|아직)"
+    r"잇|있나|언제|몇\s*개|남았|성공|올라|대기|끝나|완성|아직|"
+    r"되고\s*있|돌아가|체크|확인|상황|어떻게\s*돼)"
 )
 _MAX_ROWS = 8
 _MAX_CRON_SCAN = 8
@@ -135,7 +136,16 @@ def build_status_context(home: Path) -> str:
         newest = sorted(rows, key=lambda r: r.get("id", 0) if isinstance(r.get("id"), int) else 0,
                         reverse=True)[:_MAX_ROWS]
         body = [_row_line(home, r) for r in newest]
-    return "\n".join([head, *body, *_cron_lines(home), _STATUS_MEANING])
+    return "\n".join([head, *body, *_pending_warning(rows), *_cron_lines(home), _STATUS_MEANING])
+
+
+def _pending_warning(rows: list[dict]) -> list[str]:
+    """pending 정보를 받고도 "공정에 들어갔습니다"라고 답한 사례(재측정 2/5) 때문에 따로 못박는다."""
+    ids = [str(r.get("id")) for r in rows if r.get("status") == "pending"]
+    if not ids:
+        return []
+    return [f"주의: id={', '.join(ids)}은(는) pending(아직 시작 전)이다. cron이 집어 가기 전까지 "
+            f"제작은 시작되지 않았으므로 '제작이 시작됐다', '진행 중', '공정에 들어갔다'고 말하지 말 것."]
 
 
 def status_payload(payload, home: Path) -> str:
