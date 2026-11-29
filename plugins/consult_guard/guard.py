@@ -19,6 +19,9 @@
   단 ②~④는 부정("협의 없이"), 가능·제안("~할 수 있습니다", "원하시면"), 질문, 사용자 말 인용,
   오류 설명, 큐·산출물·상태 문맥(큐·등록·파일·경로·pending·done) 문장이면 제외한다. 접미어 없는
   "이름:" 라벨은 본문이 10자 이상이고 상태 문맥이 아닐 때만 인정한다("writer: done" 제외).
+- 알려진 한계: Hermes 컨텍스트 압축은 session_id를 새로 만든다(conversation_compression.py). 압축이
+  일어난 턴이나, 압축으로 history의 tool_calls가 요약된 뒤 예전 협의를 되짚는 답변에는 고지가 잘못 붙을
+  수 있다. 같은 턴에 타임아웃(status=error)으로 끝난 협의도 그 턴에는 인정하지 않는다.
 - 고지 문구는 사실만 말한다: "※ 이번 대화에서 writer 호출 기록은 없습니다." 판정이 틀려도 참인 문장이다
   (리뷰 5회 중 3회가 합성 문장 오탐이라 사용자가 결정, 2026-11-29). 대신 "writer의 의견을 바탕으로 정리했습니다" 같은 약한 날조는 놓친다.
 """
@@ -39,6 +42,9 @@ _WINDOW = 16
 _MARKUP = re.compile(r"[*`\[\]_#>]")
 _SENTENCE = re.compile(r"(?<=[.!?。])\s+|\n+")
 _MAX_TEXT = 20000
+_MAX_SENTENCE = 2000   # 한 문장 판정 길이 상한(긴 무개행 텍스트 대비)
+_MAX_MENTIONS = 20     # 한 문장에서 볼 이름 언급 상한
+_SPACES = re.compile(r"[ \t\u3000\u00a0]+")  # 공백 연속을 하나로(라벨 정규식 백트래킹 방지)
 
 # 라벨: 이름 (괄호 별칭)? (의견|생각…)? 뒤에 콜론. 접미어가 있으면 강한 라벨
 _LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?P<suffix>'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|"
@@ -54,13 +60,13 @@ _STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|�
 _CONSULTED_VERB = re.compile(r"(협의하여|협의해서|협의해)")
 _OUTPUT_PAST = re.compile(r"(도출|결정|정리|확정|선정|구성|선택)(했|하였)")
 # 큐·산출물·상태 문맥("writer: done", "협의하여 큐에 등록했습니다", "알려준 경로에 저장")은 보고가 아니다
-_STATUS_CTX = re.compile(r"(큐|등록|넣었|저장|파일|경로|대기|완료|생성|pending|done|queued|queue|"
-                         r"in_progress|error|status|성공)", re.I)
+_STATUS_CTX = re.compile(r"(큐|등록|넣었|저장|파일|경로|대기|완료|생성|작성\s*중|진행\s*중|처리\s*중|검수|"
+                         r"\d+\s*/\s*\d+|pending|done|queued|queue|in_progress|error|status|성공)", re.I)
 _LABEL_MIN_BODY = 10  # 접미어 없는 "이름:" 라벨은 본문이 이 길이 이상일 때만 인용으로 본다
 # 대괄호 머리말 "[seo-director 제안]", "[트렌드 리서처 의견]" — 마크업 제거 전에 본다
 _BRACKET = re.compile(r"\[([^\]\n]{1,40})\]")
 _ACCORDING = re.compile(r"according\s+to\s*$", re.I)
-_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|(?<![가-힣])안\s*했|하지\s*않|아직|생략|"
+_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|없어서|(?<![가-힣])안\s*했|하지\s*않|아직|생략|"
                        r"\bnot\b|\bno\b|without|nothing|never|\bnone\b)", re.I)
 _OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|하려면|구하려면|"
                     r"보시려면|보려면|싶으시면|요청하세요|말씀해|"
@@ -123,7 +129,7 @@ def _mentions(sentence: str) -> list[tuple[str, re.Match]]:
     for profile, patterns in _ALIASES.items():
         for pat in patterns:
             hits.extend((profile, m) for m in pat.finditer(sentence))
-    return hits
+    return sorted(hits, key=lambda h: h[1].start())[:_MAX_MENTIONS]
 
 
 def _is_label_claim(after: str) -> bool:
@@ -160,12 +166,13 @@ def claimed_profiles(text: Any) -> set[str]:
     if not isinstance(text, str):
         return set()
     claims: set[str] = set()
-    for inner in _BRACKET.findall(text[:_MAX_TEXT]):
+    text = _SPACES.sub(" ", text[:_MAX_TEXT])
+    for inner in _BRACKET.findall(text):
         for profile, m in _mentions(inner):
             if _HEADER.match(inner[m.end():]):
                 claims.add(profile)
-    for raw in _SENTENCE.split(text[:_MAX_TEXT]):
-        sentence = _MARKUP.sub("", raw)
+    for raw in _SENTENCE.split(text):
+        sentence = _MARKUP.sub("", raw)[:_MAX_SENTENCE]
         for profile, m in _mentions(sentence):
             if profile not in claims and _is_claim(sentence, m):
                 claims.add(profile)

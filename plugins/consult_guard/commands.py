@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 
 PROFILE_NAMES = frozenset({"writer", "seo-director", "trend-researcher"})
@@ -22,7 +23,11 @@ _PROFILE_OPTS = {"-p", "--profile"}
 _MAX_DEPTH = 3
 
 
+_CONTINUATION = re.compile(r"\\\r?\n")  # 백슬래시 줄 이어쓰기 "hermes -p writer \<개행> chat"
+
+
 def _tokens(cmd: str) -> list[str] | None:
+    cmd = _CONTINUATION.sub(" ", cmd)  # 줄 이어쓰기를 먼저 이어 붙여야 개행 → ";" 치환에 안 쪼개진다
     lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
     lex.commenters = "#"

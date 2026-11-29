@@ -346,3 +346,37 @@ def test_notice_is_factual_only():
 ])
 def test_label_header_forms_still_flagged(text, want):
     assert g.claimed_profiles(text) == want
+
+
+# --- 6차 리뷰(7da31b3) 반영: 줄 이어쓰기 협의 / ReDoS / 진행 상태 불릿 ---
+
+@pytest.mark.parametrize("cmd", [
+    'hermes -p writer \\\n  chat -q "hi"',
+    '/opt/hermes/.venv/bin/hermes \\\n  -p writer \\\n  chat \\\n  -q "긴 질문"',
+    'hermes -p writer \\\r\n chat -q hi',
+])
+def test_line_continuation_is_credited(cmd):
+    assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == {"writer"}
+
+
+@pytest.mark.parametrize("text", [
+    "writer" + " " * 4000 + "x",
+    "writer " * 3000,
+    "(writer)" * 2500,
+    "작가" + "\t" * 4000 + ":",
+])
+def test_pathological_text_is_fast(text):
+    import time
+    t0 = time.perf_counter()
+    g.claimed_profiles(text)
+    assert time.perf_counter() - t0 < 0.5
+
+
+@pytest.mark.parametrize("text", [
+    "현재 큐 상태입니다.\n- writer: 대본 작성 중 (3/5 섹션)\n- seo-director: 대기",
+    "- writer: 섹션 2 진행 중입니다",
+    "- trend-researcher: 처리 중, 잠시만 기다려 주세요",
+    "trend-researcher의 알려준 결과가 없어서 제가 정리했습니다.",
+])
+def test_progress_bullets_not_flagged(text):
+    assert g.claimed_profiles(text) == set()
