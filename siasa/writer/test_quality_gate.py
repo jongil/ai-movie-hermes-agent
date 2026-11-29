@@ -196,3 +196,10 @@ def test_format_quality_clean_report_shows_none_sections():
     out = format_quality(quality_review(BASELINE_LIKE, PROFILE))
     assert "[편차 플래그] 없음" in out
     assert "[신뢰도저하 표현] 없음" in out
+
+
+
+def test_blocklist_surfaces_legacy_narrator_residue():
+    # 가드가 못 지운 옛 화자 흔적은 .review.txt에 표면화한다(차단 아님)
+    phrases = {h["phrase"] for h in blocklist_violations("본문입니다.\n지금까지 임한수였습니다. 다음 시간에 찾아뵙겠습니다.")}
+    assert {"임한수", "찾아뵙겠"} <= phrases

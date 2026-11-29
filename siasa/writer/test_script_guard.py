@@ -319,6 +319,13 @@ BODY_SENTENCES_WITH_RITUAL_WORDS = [
     "판단은 여러분이 하시고, 우선 금리부터 보세요.",
     "오늘 한 이야기가 여러분의 판단에 도움이 되었으면 합니다.",
     "다음에 은행에 가시면 금리 인하 요구권부터 찾아보세요.",
+    # 2차 리뷰 재현 입력
+    "판단은 여러분 가계 형편에 맞게 하시는 게 좋습니다.",
+    "복잡한 세상, 이 제도들을 차분한 마음으로 살펴보세요.",
+    "저는 임대 수익이 아니라 안정이 중요하다고 봅니다.",
+    "저는 임신 중인 분을 만났습니다.",
+    "나는 임금이 오르길 바란다는 분도 많습니다.",
+    "다음에 통장을 만들 때 금리를 찾겠습니다.",
 ]
 
 
@@ -348,3 +355,27 @@ def test_blank_lines_outside_tail_zone_untouched():
 def test_removed_tail_ritual_lists_real_tail_rituals():
     removed = removed_tail_ritual(BODY + "\n\n" + REAL_TAILS[0][1])
     assert removed == ["나는 임한수, 다음에 또 유익한 이야기 가지고 찾아뵙겠습니다."]
+
+
+# 2차 리뷰 재현: 실측 밖 흔한 변형도 꼬리에서 지운다(옛 화자 이름이 TTS로 나가면 안 된다)
+LEGACY_VARIANTS_TO_STRIP = [
+    "다음 시간에 또 찾아뵙겠습니다.",
+    "지금까지 임한수였습니다.",
+    "저는 임한수입니다.",
+    "다음에 또 뵙겠습니다.",
+    "복잡한 세상일수록 제대로 알고 살아갑시다.",
+    "같이 읽어가요.",
+    "판단은 여러분이 하시는 거예요.",
+    "결정은 여러분의 몫입니다.",
+    "저는 전문가가 아니라서 정확하지 않을 수 있습니다.",
+    "오늘도 끝까지 들어주셔서 감사합니다.",
+]
+
+
+@pytest.mark.parametrize("sentence", LEGACY_VARIANTS_TO_STRIP)
+def test_legacy_variant_stripped_in_tail_zone(sentence):
+    text = BODY + "\n이번 주에 고지서부터 확인해보세요.\n" + sentence
+    out = ensure_closing(text)
+    assert sentence not in out
+    assert "이번 주에 고지서부터 확인해보세요." in out
+    assert removed_tail_ritual(text) == [sentence]
