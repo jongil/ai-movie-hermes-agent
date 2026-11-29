@@ -44,14 +44,17 @@ _SENTENCE = re.compile(r"(?<=[.!?。])\s+|\n+")
 _MAX_TEXT = 20000
 _MAX_SENTENCE = 2000   # 한 문장 판정 길이 상한(긴 무개행 텍스트 대비)
 _MAX_MENTIONS = 20     # 한 문장에서 볼 이름 언급 상한
-_SPACES = re.compile(r"[ \t\u3000\u00a0]+")  # 공백 연속을 하나로(라벨 정규식 백트래킹 방지)
+# 개행을 뺀 모든 공백(\r, \x0c, \u2003 …)을 공백 하나로. 이후 정규식은 공백을 " ?" 하나로만 다룬다.
+# 연속된 \s*가 겹치면 공백이 길 때 3제곱 백트래킹이 난다(리뷰 6·7차). 목록이 아니라 구조로 막는다
+_SPACES = re.compile(r"[^\S\n]+")
+_LABEL_SCAN = 80  # 라벨·머리말은 이름 뒤 이 길이만 본다
 
 # 라벨: 이름 (괄호 별칭)? (의견|생각…)? 뒤에 콜론. 접미어가 있으면 강한 라벨
-_LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?P<suffix>'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|"
-                    r"보고|input|view|opinion|take|feedback)?\s*[:：](?P<body>.*)$", re.I)
+_LABEL = re.compile(r"^ ?(?:\([^)]{0,30}\) ?)?(?:(?P<suffix>'s \w+|의견|생각|판단|제안|피드백|조언|분석|"
+                    r"보고|input|view|opinion|take|feedback) ?)?[:：](?P<body>.*)$", re.I)
 # 머리말: "[seo-director 제안]", "seo-director's input" 처럼 이름+보고 명사만 있는 줄
-_HEADER = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+)?(?:의견|제안|피드백|조언|분석|input|"
-                     r"opinion|feedback|suggestions?)\s*$", re.I)
+_HEADER = re.compile(r"^ ?(?:\([^)]{0,30}\) ?)?(?:'s )?(?:의견|제안|피드백|조언|분석|input|"
+                     r"opinion|feedback|suggestions?) ?$", re.I)
 # 이름 바로 뒤 보고 표현. strong = 과거 사실 보고(예정 어미가 있어도 주장)
 _STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|상의했|상의한|따르면|물어봤|물어본|물어보니|"
                      r"알려준|알려줬|말했|말하길|라고\s*(?:했|합니다|하네요)|다고\s*했|래요|답변이\s*왔|"
@@ -68,7 +71,7 @@ _BRACKET = re.compile(r"\[([^\]\n]{1,40})\]")
 _ACCORDING = re.compile(r"according\s+to\s*$", re.I)
 _NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|없어서|(?<![가-힣])안\s*했|하지\s*않|아직|생략|"
                        r"\bnot\b|\bno\b|without|nothing|never|\bnone\b)", re.I)
-_OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|하려면|구하려면|"
+_OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|하려면|구하려면|받으려면|"
                     r"보시려면|보려면|싶으시면|요청하세요|말씀해|"
                     r"\bcan\b|\bcould\b|\bwould\b|if\s+you)", re.I)
 _USER_QUOTE = re.compile(r"(사용자|말씀하신|요청하신|원하신다고|물어보셨|질문하신)")
@@ -133,9 +136,9 @@ def _mentions(sentence: str) -> list[tuple[str, re.Match]]:
 
 
 def _is_label_claim(after: str) -> bool:
-    if _HEADER.match(after):
+    if len(after) <= _LABEL_SCAN and _HEADER.match(after):
         return True
-    label = _LABEL.match(after)
+    label = _LABEL.match(after[:_LABEL_SCAN])
     if not label:
         return False
     body = label.group("body").strip()
@@ -168,11 +171,12 @@ def claimed_profiles(text: Any) -> set[str]:
     claims: set[str] = set()
     text = _SPACES.sub(" ", text[:_MAX_TEXT])
     for inner in _BRACKET.findall(text):
+        inner = _SPACES.sub(" ", _MARKUP.sub("", inner))
         for profile, m in _mentions(inner):
             if _HEADER.match(inner[m.end():]):
                 claims.add(profile)
     for raw in _SENTENCE.split(text):
-        sentence = _MARKUP.sub("", raw)[:_MAX_SENTENCE]
+        sentence = _SPACES.sub(" ", _MARKUP.sub("", raw))[:_MAX_SENTENCE]  # 마크업 제거 뒤 공백 재정규화
         for profile, m in _mentions(sentence):
             if profile not in claims and _is_claim(sentence, m):
                 claims.add(profile)

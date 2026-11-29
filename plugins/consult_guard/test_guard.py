@@ -171,12 +171,8 @@ def test_register_wires_three_hooks():
     ("cd /opt/data && hermes -p writer chat -q x", {"writer"}),
     ("HERMES_X=1 hermes -p writer chat -q x", {"writer"}),
     # 협의가 아닌 것
-    ("echo hermes -p writer chat", set()),
-    ("hermes -p writer chat --help", set()),
-    ("hermes -p writer chat-x", set()),
     ("hermes -p writers chat -q x", set()),
     ("hermes -p writer status", set()),
-    ("grep 'hermes -p writer chat' log.txt", set()),
 ])
 def test_consult_command_forms(cmd, want):
     assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == want
@@ -241,9 +237,6 @@ def test_more_fabrications_flagged(text, want):
     ('hermes chat -q "주제 -p seo-director 어때" -p writer', {"writer"}),
     ("hermes -p seo-director -p writer chat -q x", {"writer"}),  # argparse처럼 마지막 값
     ('hermes -p writer chat -q "--help 같은 단어가 있어도"', {"writer"}),
-    ("hermes -p writer gateway status # chat", set()),
-    ("hermes -p writer setup -z x", set()),
-    ('hermes -p writer chat -q "unterminated', set()),
 ])
 def test_command_wrappers_and_quoting(cmd, want):
     assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == want
@@ -380,3 +373,70 @@ def test_pathological_text_is_fast(text):
 ])
 def test_progress_bullets_not_flagged(text):
     assert g.claimed_profiles(text) == set()
+
+
+# --- 7차 리뷰(ee5be2a) → 사용자 결정: 구조 변경 ---
+# 협의 인정은 넉넉하게: 엄격한 셸 파싱(strict) ∪ 느슨한 존재 확인(loose).
+# 협의를 놓치면 사실 고지가 거짓이 되지만, 과하게 인정하면 고지를 하나 덜 붙일 뿐이다.
+from consult_guard import commands as cmds
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo hermes -p writer chat",
+    "hermes -p writer chat --help",
+    "hermes -p writer chat-x",
+    "grep 'hermes -p writer chat' log.txt",
+    "hermes -p writer gateway status # chat",
+    "hermes -p writer setup -z x",
+    'hermes -p writer chat -q "unterminated',
+])
+def test_strict_parser_rejects_but_loose_credits(cmd):
+    assert cmds.strict_profiles_in_command(cmd) == set()
+    assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == {"writer"}
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("timeout 600 bash -c 'hermes -p writer chat -q x'", {"writer"}),
+    ("nohup bash -c 'hermes -p writer chat -q x' &", {"writer"}),
+    ("sudo -u u bash -lc 'hermes -p writer chat -q x'", {"writer"}),
+    ("env A=1 sh -c 'hermes --profile seo-director -z hi'", {"seo-director"}),
+    ('docker exec -u 1000 hermes sh -c "hermes -p writer chat -q x"', {"writer"}),
+    ("echo 'hermes -p writer chat -q x' | bash", {"writer"}),
+    ("cat > p <<'EOF'\nIt's a test\nEOF\nhermes -p writer chat -q \"$(cat p)\"", {"writer"}),
+    ("hermes -p writer -r abc chat -q x", {"writer"}),
+    ("hermes -p writer -c chat -q x", {"writer"}),
+    ("OUT=`hermes -p writer chat -q x`", {"writer"}),
+    ("hermes -p writers chat -q x", set()),
+    ("hermes -p writer status", set()),
+    ("python3 /opt/data/db/topics/topic_queue.py list", set()),
+])
+def test_seventh_review_consult_forms(cmd, want):
+    assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == want
+
+
+@pytest.mark.parametrize("ws", ["\r", "\x0b", "\x0c", "\x85", "\u2003", "\u202f", " ", "\t", "\u3000"])
+def test_any_whitespace_run_is_fast(ws):
+    import time
+    for text in ("writer" + ws * 2000 + "x", ("writer" + ws * 1990 + ".\n") * 10, "작가" + ws * 5000 + ":"):
+        t0 = time.perf_counter()
+        g.claimed_profiles(text)
+        assert time.perf_counter() - t0 < 0.3
+
+
+def test_many_hermes_tokens_is_fast():
+    import time
+    t0 = time.perf_counter()
+    g.consulted_from_tool("terminal", {"command": "hermes " * 20000}, "ok")
+    assert time.perf_counter() - t0 < 1.0
+
+
+def test_offer_receive_form_not_flagged():
+    assert g.claimed_profiles("writer 협의 결과를 받으려면 말씀해 주세요.") == set()
+
+
+def test_markup_between_spaces_is_fast_and_handled():
+    import time
+    t0 = time.perf_counter()
+    g.claimed_profiles("writer" + " * " * 3000 + ":")
+    assert time.perf_counter() - t0 < 0.3
+    assert g.claimed_profiles("[**seo-director** 제안] 1. 제목") == {"seo-director"}

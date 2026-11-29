@@ -1,8 +1,14 @@
-"""셸 명령에서 협의 호출(`hermes -p <프로필> chat|-z`) 찾기 — shlex 토큰 단위.
+"""셸 명령에서 협의 호출(`hermes -p <프로필> chat|-z`) 찾기 — 엄격(shlex) ∪ 느슨(존재 확인).
 
 정규식으로 명령 문자열을 훑으면 따옴표 안 프롬프트의 `;`·`-p`·`--help`에 속고, `timeout`·`bash -c`
 같은 래퍼를 놓친다(리뷰 23dd387). 협의를 못 알아보면 정직한 답변에 고지가 잘못 붙으므로(1순위 피해)
-인식은 넉넉하게, 단 `echo`·`grep` 같은 문자열 출력/검색 명령 안의 hermes는 제외한다.
+인식은 넉넉하게 한다.
+
+- strict: shlex 토큰 단위. `echo`·`grep` 안의 문자열, `--help`, 주석은 제외한다.
+- loose: shlex가 실패하거나(heredoc 본문의 홀수 따옴표) 형태를 놓쳐도(`timeout 600 bash -c '…'`,
+  백틱, `-r <세션>`), 같은 줄에 `hermes`·`-p <프로필>`·`chat|-z|--oneshot`이 함께 있으면 인정한다.
+- 최종 = strict ∪ loose. 과하게 인정하면 고지를 하나 덜 붙일 뿐이지만, 놓치면 사실 고지
+  ("호출 기록은 없습니다")가 거짓이 된다(리뷰 6·7차, 사용자 결정 2026-11-29).
 """
 from __future__ import annotations
 
@@ -16,11 +22,17 @@ _TEXT_COMMANDS = {"echo", "printf", "grep", "egrep", "rg", "cat", "sed", "awk", 
                   "less", "ls", "find", "which", "type", "man"}
 _SHELLS = {"bash", "sh", "zsh", "dash"}
 # hermes 최상위·chat 옵션 중 값을 받는 것(hermes --help / chat --help, 2026-11-29)
-_VALUE_OPTS = {"-m", "--model", "--provider", "-t", "--toolsets", "--resume", "--skills", "-s",
+_VALUE_OPTS = {"-m", "--model", "--provider", "-t", "--toolsets", "-r", "--resume", "--skills", "-s",
                "--image", "--max-turns", "--source", "-q", "--query"}
 _ASK_OPTS = {"-z", "--oneshot"}
 _PROFILE_OPTS = {"-p", "--profile"}
 _MAX_DEPTH = 3
+_MAX_CMD = 20000          # 판정할 명령 길이 상한
+_MAX_HERMES_TOKENS = 50   # 한 조각/명령에서 볼 hermes 언급 상한(이차 시간 방지)
+_LOOSE_WINDOW = 400
+_LOOSE_HERMES = re.compile(r"(?<![\w-])hermes(?=[\s'\"`;)]|$)")
+_LOOSE_PROFILE = re.compile(r"(?<![\w-])(?:-p|--profile)(?:\s+|=)?[\"']?(writer|seo-director|trend-researcher)(?![\w-])")
+_LOOSE_MODE = re.compile(r"(?<![\w-])(?:chat|-z|--oneshot)(?!\w)")
 
 
 _CONTINUATION = re.compile(r"\\\r?\n")  # 백슬래시 줄 이어쓰기 "hermes -p writer \<개행> chat"
@@ -100,22 +112,47 @@ def _from_segment(seg: list[str], depth: int) -> set[str]:
             if tok.startswith("-") and "c" in tok[1:] and j + 1 < len(seg):
                 return profiles_in_command(seg[j + 1], depth + 1)
     found = set()
+    hermes_seen = 0
     for k, tok in enumerate(seg):  # 래퍼(timeout·sudo·env·docker exec …) 뒤의 hermes도 찾는다
         if _is_hermes(tok):
+            hermes_seen += 1
+            if hermes_seen > _MAX_HERMES_TOKENS:
+                break
             profile = _parse_hermes_args(seg[k + 1:])
             if profile:
                 found.add(profile)
     return found
 
 
-def profiles_in_command(cmd: str, depth: int = 0) -> set[str]:
-    """셸 명령 문자열에서 실제로 실행되는 협의 호출의 프로필 집합."""
+def strict_profiles_in_command(cmd: str, depth: int = 0) -> set[str]:
+    """shlex 토큰 단위로 실제 실행되는 협의 호출의 프로필 집합(못 읽으면 빈 집합)."""
     if not isinstance(cmd, str) or not cmd.strip():
         return set()
-    tokens = _tokens(cmd)
+    tokens = _tokens(cmd[:_MAX_CMD])
     if tokens is None:
         return set()
     found: set[str] = set()
     for seg in _segments(tokens):
         found |= _from_segment(seg, depth)
     return found
+
+
+def loose_profiles_in_command(cmd: str) -> set[str]:
+    """같은 줄에 hermes·-p <프로필>·chat|-z가 함께 있으면 그 프로필(따옴표·래퍼 무시)."""
+    if not isinstance(cmd, str):
+        return set()
+    text = _CONTINUATION.sub(" ", cmd[:_MAX_CMD])
+    found: set[str] = set()
+    for n, m in enumerate(_LOOSE_HERMES.finditer(text)):
+        if n >= _MAX_HERMES_TOKENS:
+            break
+        line = text[m.end():m.end() + _LOOSE_WINDOW].split("\n", 1)[0]
+        prof = _LOOSE_PROFILE.findall(line)
+        if prof and _LOOSE_MODE.search(line):
+            found.add(prof[-1])
+    return found
+
+
+def profiles_in_command(cmd: str, depth: int = 0) -> set[str]:
+    """협의 호출의 프로필 집합 = strict ∪ loose."""
+    return strict_profiles_in_command(cmd, depth) | loose_profiles_in_command(cmd)
