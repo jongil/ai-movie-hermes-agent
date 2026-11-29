@@ -173,3 +173,43 @@ def test_digest_record_has_no_summary_field(tmp_path):
     run(deps)
     row = json.loads(deps.paths.digests.read_text(encoding="utf-8").splitlines()[0])
     assert "summary" not in row["items"][0]
+
+
+# ---- 5차 리뷰 반영 ----
+
+def _with_sources(deps, n=9):
+    deps.paths.sources.write_text(json.dumps([{"id": f"s{i}"} for i in range(n)]), encoding="utf-8")
+
+
+@pytest.mark.parametrize("collected,notice", [
+    ({"errors": {f"s{i}": "URLError: down" for i in range(9)}}, "수집 실패 9/9곳"),
+    ({"errors": {f"s{i}": "URLError: down" for i in range(5)}}, "수집 실패 5/9곳"),
+    ({"skipped": "다른 수집이 실행 중"}, "수집 건너뜀"),
+])
+def test_run_digest_alerts_when_collection_mostly_fails(tmp_path, collected, notice):
+    deps = Deps(tmp_path, [])                               # 기존 저장분엔 새 이슈 없음 → 예전엔 조용히 끝났다
+    _with_sources(deps)
+    deps.collect = lambda store, sources, now: collected
+    res = run(deps)
+    assert res["sent"] is False and notice in res["error"]
+    assert len(deps.sent) == 1 and deps.sent[0].startswith("[뉴스 다이제스트 실패]") and notice in deps.sent[0]
+
+
+def test_run_digest_tolerates_minor_source_failures(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "국민연금 202조 감소")])
+    _with_sources(deps)
+    deps.collect = lambda store, sources, now: {"added": 3, "errors": {"s0": "stale"}}
+    res = run(deps)
+    assert res["sent"] is True and res["collect"]["errors"] == {"s0": "stale"}
+
+
+@pytest.mark.parametrize("text", ["[[[as_document]] 속보", "[[[[audio_as_voice]]", "x[[[[[as_document]]"])
+def test_neutralize_directives_handles_nested_brackets(text):
+    out = nd.neutralize_directives(text)
+    assert "[[" not in out
+
+
+def test_failure_notice_is_neutralized(tmp_path):
+    deps = Deps(tmp_path, [], collect_error=OSError("MEDIA:/tmp/x.png [[as_document]]"))
+    run(deps)
+    assert "MEDIA:" not in deps.sent[0] and "[[" not in deps.sent[0]

@@ -105,7 +105,10 @@ def neutralize_directives(text: str) -> str:
     `MEDIA:<경로>`는 대소문자 무시로 첨부 지시가 되고(gateway/platforms/base.py MEDIA_TAG_CLEANUP_RE),
     `[[as_document]]`·`[[audio_as_voice]]`는 전송 방식 지시다.
     """
-    return _MEDIA.sub(lambda m: m.group(1) + " :", text).replace("[[", "[ [")
+    text = _MEDIA.sub(lambda m: m.group(1) + " :", text)
+    while "[[" in text:                       # `[[[as_document]]`처럼 겹친 대괄호도 끝까지 깬다
+        text = text.replace("[[", "[ [")
+    return text
 
 
 # ---- 발송·기록 ----
@@ -163,9 +166,35 @@ def publish(paths: Paths, now: str, items: list[dict], message: str, send: Calla
 
 # ---- 파이프라인 ----
 
+def _source_count(sources: Path) -> int | None:
+    try:
+        data = json.loads(sources.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return len(data) if isinstance(data, list) else None
+
+
+def check_collect(collected: dict, sources: Path) -> None:
+    """수집이 건너뛰어졌거나 소스 절반 이상이 실패하면 예외(→ 실패 알림). 일부 실패는 결과 JSON에만 남긴다.
+
+    collect는 소스별 실패를 errors로 격리하고 예외를 내지 않으므로, 여기서 보지 않으면
+    전부 실패해도 '새 이슈 없음'으로 조용히 끝난다.
+    """
+    if "skipped" in collected:
+        raise RuntimeError(f"수집 건너뜀: {collected['skipped']}")
+    errors = collected.get("errors") or {}
+    if not errors:
+        return
+    total = _source_count(sources)
+    if total is None or len(errors) * 2 >= total:
+        names = ", ".join(sorted(errors))
+        raise RuntimeError(f"수집 실패 {len(errors)}/{total if total is not None else '?'}곳: {names}"[:150])
+
+
 def _pipeline(paths: Paths, now: str, collect: Callable, select: Callable,
               send: Callable, dry_run: bool) -> dict:
     collected = collect(paths.store, paths.sources, now)
+    check_collect(collected, paths.sources)
     issues = select(paths, now)
     if not issues:
         return {"sent": False, "reason": "기준을 넘는 새 이슈 없음", "collect": collected}
@@ -193,7 +222,7 @@ def run_digest(paths: Paths, now: str, collect: Callable, select: Callable,
             log.error("다이제스트 실패: %s", error)
             if not dry_run:
                 try:
-                    send(f"[뉴스 다이제스트 실패] {error}")
+                    send(neutralize_directives(f"[뉴스 다이제스트 실패] {error}"))
                 except Exception:  # noqa: BLE001
                     log.error("실패 알림도 보내지 못함")
             return {"sent": False, "error": error}

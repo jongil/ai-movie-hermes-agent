@@ -35,6 +35,8 @@ def build_issues(articles: list[dict], now: str, hours: int) -> list[dict]:
     cutoff = datetime.fromisoformat(now) - timedelta(hours=hours)
     groups: dict[str, list[dict]] = {}
     for a in articles:
+        if not all(isinstance(a.get(k), str) and a[k] for k in ("cluster_id", "source_name", "url", "title")):
+            continue                     # 형태가 깨진 기사는 건너뛴다(한 줄 때문에 매 회차 실패 알림이 나가지 않게)
         if _when(a) >= cutoff:
             groups.setdefault(a["cluster_id"], []).append(a)
     issues = []

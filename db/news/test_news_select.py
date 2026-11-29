@@ -81,3 +81,11 @@ def test_recent_sent_uses_final_status_per_digest(tmp_path):
     import json as _json
     p.write_text("".join(_json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     assert ns.recent_sent_cluster_ids(p, NOW, days=3) == {"c1", "c3"}
+
+
+def test_build_issues_skips_malformed_articles():
+    bad = [{"id": "b1", "title": "제목", "url": "https://x/1", "published": "2026-11-28T22:00:00+00:00",
+            "fetched_at": "2026-11-28T22:00:00+00:00"},                      # cluster_id·source_name 없음
+           {**art("b2", "제목2", "연합뉴스", "c_b"), "source_name": None}]
+    issues = ns.build_issues(PENSION + bad, NOW, hours=24)
+    assert [i["cluster_id"] for i in issues] == ["c_p"]
