@@ -129,13 +129,14 @@ def generate(prompt: dict[str, str]) -> list[str]:
     import httpx
     from gateway.config import get_settings
     from gateway.queue.connection import get_redis
-    from gateway.queue.gpu_lock import WRITER_LEASE_SECONDS, gpu_lock
+    # 배포 게이트웨이(PR #71 이후)와 같은 방식: 짧은 리스 + 하트비트 갱신
+    from gateway.queue.gpu_lock import GPU_LEASE_SECONDS, WRITER_HTTP_TIMEOUT_SECONDS, gpu_lock
 
     settings, redis = get_settings(), get_redis()
     payload = {**prompt, "seeds": SEEDS, "max_new_tokens": MAX_NEW}
-    with gpu_lock(redis, lease_seconds=WRITER_LEASE_SECONDS, wait_seconds=600):
+    with gpu_lock(redis, lease_seconds=GPU_LEASE_SECONDS, wait_seconds=600):
         resp = httpx.post(f"{settings.writer_url}/generate", json=payload,
-                          timeout=WRITER_LEASE_SECONDS)
+                          timeout=WRITER_HTTP_TIMEOUT_SECONDS)
         resp.raise_for_status()
         data = resp.json()
     if not data.get("candidates"):
