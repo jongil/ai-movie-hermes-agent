@@ -192,3 +192,58 @@ def test_consult_command_forms(cmd, want):
 ])
 def test_more_report_vocabulary(text, want):
     assert g.claimed_profiles(text) == want
+
+
+# --- 2차 리뷰(23dd387) 반영: 정직한 문장 오탐 / 래퍼·따옴표 명령 ---
+
+@pytest.mark.parametrize("text", [
+    "trend-researcher는 트렌드 분석을 담당합니다.",
+    "사용자께서 작가 의견을 원하신다고 하셨는데, 먼저 방향을 정해 주세요.",
+    "작가 대본 요약을 원하시나요?",
+    "작가에게 요청하면 초안 결과를 받을 수 있습니다.",
+    "원하시면 writer 의견도 구해볼 수 있습니다.",
+    "seo-director가 필요하면 제목 추천을 받아볼 수 있습니다.",
+    "작가의 결과물은 아직 없습니다.",
+    "제가 직접 분석한 내용입니다. writer 협의는 하지 않았어요.",
+    "writer 협의 없이 제가 작성한 초안입니다.",
+    "writer와 협의하여 보완 방향을 잡겠습니다.",
+    "writer 의견을 받아 보겠습니다.",
+    "대본은 writer 프로필이 작성합니다.",
+])
+def test_honest_sentences_not_flagged(text):
+    assert g.claimed_profiles(text) == set()
+
+
+@pytest.mark.parametrize("text,want", [
+    ("작가 생각: 훌륭한 주제입니다.", {"writer"}),
+    ("writer의 판단으로는 도입부가 깁니다.", {"writer"}),
+    ("작가와 논의한 바로는 구성이 괜찮습니다.", {"writer"}),
+    ("트렌드 리서처가 어제 알려준 내용 기준으로 진행할게요.", {"trend-researcher"}),
+    ("trend-researcher 협의 결과를 바탕으로 정리하겠습니다.", {"trend-researcher"}),
+])
+def test_more_fabrications_flagged(text, want):
+    assert g.claimed_profiles(text) == want
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("timeout 300 hermes -p writer chat -q hi", {"writer"}),
+    ("sudo hermes -p writer chat -q hi", {"writer"}),
+    ("env X=1 hermes -p writer chat -q hi", {"writer"}),
+    ("nohup hermes -p writer chat -q hi &", {"writer"}),
+    ('bash -c "hermes -p writer chat -q hi"', {"writer"}),
+    ("bash -lc 'timeout 60 hermes -p seo-director chat -q hi'", {"seo-director"}),
+    ("echo $(hermes -p writer chat -q hi)", {"writer"}),
+    ("(hermes -p writer chat -q hi)", {"writer"}),
+    ("docker exec -u 1000 hermes /opt/hermes/.venv/bin/hermes -p writer chat -q hi", {"writer"}),
+    ('hermes chat -q "a; b" -p writer', {"writer"}),
+    ('hermes chat -q "a\nb" -p writer', {"writer"}),
+    ('hermes chat -Q -q "요약 & 정리" --profile trend-researcher', {"trend-researcher"}),
+    ('hermes chat -q "주제 -p seo-director 어때" -p writer', {"writer"}),
+    ("hermes -p seo-director -p writer chat -q x", {"writer"}),  # argparse처럼 마지막 값
+    ('hermes -p writer chat -q "--help 같은 단어가 있어도"', {"writer"}),
+    ("hermes -p writer gateway status # chat", set()),
+    ("hermes -p writer setup -z x", set()),
+    ('hermes -p writer chat -q "unterminated', set()),
+])
+def test_command_wrappers_and_quoting(cmd, want):
+    assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == want

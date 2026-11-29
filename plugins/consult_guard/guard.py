@@ -4,15 +4,17 @@
 "trend-researcher 협의 결과", "작가(writer) 의견"을 지어낸 답변이 상담 시나리오 5회 중 2회씩 나왔다.
 협의를 했는지는 모델이 아니라 도구 호출 기록으로 판정한다.
 
-- 협의 인정: 이름이 정확히 `terminal`인 도구로 `hermes -p <프로필> chat`(또는 `-z`)을 실행해
-  성공한 경우.
-  gemma4는 도구 이름을 `term`, `1834507025.terminal`처럼 깨뜨려 내는 일이 있는데, 그런 호출은
+- 협의 인정(commands.py): 이름이 정확히 `terminal`인 도구로 `hermes … -p <프로필> chat|-z`를 실행해
+  성공한 경우. gemma4가 깨뜨려 낸 도구 이름(`term`, `1834507025.terminal`)은 Hermes가 고치지 못해
   실행되지 않으므로 협의로 치지 않는다.
-- 이전 턴 협의도 인정: "앞서 writer가 제안한 대로"처럼 되짚는 건 정상이라, 세션 history에 남은
-  협의 호출까지 합친다.
-- 주장 판정: 프로필 이름이 결과·의견·제안 같은 보고 표현과 같은 문장에 있거나 "writer:" 같은
-  라벨로 의견을 인용하면 주장으로 본다. "writer에게 물어보겠습니다" 같은 예정 문장과
-  오류 설명 문장은 제외한다.
+- 이전 턴 협의도 인정: 세션 history에 남은 협의 호출까지 합친다("앞서 writer가 제안한 대로").
+- 주장 판정: 가장 큰 피해는 정직한 답변에 고지가 잘못 붙는 것이라 좁게 잡는다.
+  ① 라벨 인용("**Writer:**", "작가(writer) 의견:", "[seo-director 제안]")
+  ② 이름 바로 뒤(16자 이내)의 보고 표현("와 협의한 결과", "의 의견", "가 알려준", "'s input")
+  ③ 영어 "according to <이름>"
+  단 ②·③은 부정("협의 없이", "아직 없습니다"), 가능·제안("~할 수 있습니다", "원하시면"), 질문,
+  사용자 말 인용, 오류 설명 문장이면 제외하고, 예정 문장("협의하겠습니다")은 과거 보고 표현이
+  없을 때 제외한다.
 """
 from __future__ import annotations
 
@@ -20,28 +22,39 @@ import json
 import re
 from typing import Any, Iterable
 
+from .commands import profiles_in_command
+
 PROFILES: dict[str, tuple[str, ...]] = {
     "writer": ("writer", "작가"),
     "seo-director": ("seo-director", "seo director", "seo 디렉터", "seo디렉터"),
     "trend-researcher": ("trend-researcher", "trend researcher", "트렌드 리서처", "트렌드리서처", "리서처"),
 }
-_PROFILE_NAMES = "writer|seo-director|trend-researcher"
-# 한 명령 조각이 hermes로 시작해야 한다(앞에 VAR=값 허용). "echo hermes …", "grep 'hermes …'" 제외
-_HERMES_HEAD = re.compile(r"^\s*(?:\w+=\S*\s+)*(?:\S*/)?hermes(?=\s)(.*)$", re.S)
-_PROFILE_OPT = re.compile(rf"\s(?:-p|--profile)(?:\s+|=)[\"']?({_PROFILE_NAMES})[\"']?(?=\s|$)")
-_ASK_MODE = re.compile(r"\s(?:chat|-z|--oneshot)(?=\s|=|$)")  # 대화형 chat 또는 한 번 묻기(-z)
-_HELP = re.compile(r"\s(?:-h|--help)(?=\s|$)")
-_SEGMENT = re.compile(r"\s*(?:&&|\|\||[;|&\n])\s*")
-_REPORT = re.compile(r"(결과|따르면|의견|제안|분석|조언|답변|요약|진단|추천|협의|피드백|검토\s*내용|"
-                     r"물어봤|물어본|알려준|알려줬|알려왔|말했|말하길|래요|라고\s*(?:했|합니다|하네요)|"
-                     r"input|suggest|recommend|opinion|analy|feedback|propos|advice|insight|"
-                     r"says|said|told|according\s+to)", re.I)
-_FUTURE = re.compile(r"(겠습니다|겠어요|겠다|할게요|볼게요|드릴게요|할까요|볼까요|예정)")
-# 오류 설명 속 언급("`writer` 단계에서 결과값을 받아오지 못함")은 협의 주장이 아니다
-_FAILURE = re.compile(r"(오류|실패|에러|error|503|받아오지|못했|못함|못하)", re.I)
-_PAST = re.compile(r"(결과|따르면|했습니다|였습니다|했다|했고|했으며|드렸|주었|줬)")
+_WINDOW = 16
+_MARKUP = re.compile(r"[*`\[\]_#>]")
 _SENTENCE = re.compile(r"(?<=[.!?。])\s+|\n+")
 _MAX_TEXT = 20000
+
+# 라벨: 이름 (괄호 별칭)? (의견|생각…)? 뒤에 콜론
+_LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|"
+                    r"input|view|opinion|take|feedback)?\s*[:：]", re.I)
+# 머리말: "[seo-director 제안]", "seo-director's input" 처럼 이름+보고 명사만 있는 줄
+_HEADER = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+)?(?:의견|제안|피드백|조언|분석|input|"
+                     r"opinion|feedback|suggestions?)\s*$", re.I)
+# 이름 바로 뒤 보고 표현. strong = 과거 사실 보고(예정 어미가 있어도 주장)
+_STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|따르면|물어봤|물어본|알려준|알려줬|"
+                     r"말했|말하길|라고\s*(?:했|합니다|하네요)|래요|결과|'s\s+input|says|said|told)", re.I)
+_WEAK = re.compile(r"(협의하여|협의해|의견|제안|조언|피드백|생각|판단|추천|suggest|recommend|thinks|"
+                   r"believes|input)", re.I)
+_ACCORDING = re.compile(r"according\s+to\s*$", re.I)
+_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|안\s*했|하지\s*않|아직|"
+                       r"\bnot\b|\bno\b|without)", re.I)
+_OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|"
+                    r"\bcan\b|\bcould\b|\bwould\b|if\s+you)", re.I)
+_USER_QUOTE = re.compile(r"(사용자|말씀하신|요청하신|원하신다고|물어보셨|질문하신)")
+_QUESTION = re.compile(r"(\?|나요|까요|습니까)\s*$")
+_FUTURE = re.compile(r"(겠습니다|겠어요|겠다|할게요|볼게요|드릴게요|예정|will\b|going\s+to)", re.I)
+# 오류 설명 속 언급("`writer` 단계에서 결과값을 받아오지 못함")은 협의 주장이 아니다
+_FAILURE = re.compile(r"(오류|실패|에러|error|503|받아오지|못했|못함|못하)", re.I)
 
 
 def _alias_pattern(alias: str) -> re.Pattern:
@@ -52,8 +65,6 @@ def _alias_pattern(alias: str) -> re.Pattern:
 
 
 _ALIASES = {p: [_alias_pattern(a) for a in names] for p, names in PROFILES.items()}
-# 라벨 인용: "**Trend Researcher:**", "작가(writer):", "[seo-director 의견]"
-_LABEL_TAIL = re.compile(r"^[\s\)\]）*]*[:：]")
 
 
 def _command_of(args: Any) -> str:
@@ -66,23 +77,6 @@ def _command_of(args: Any) -> str:
         cmd = args.get("command")
         return cmd if isinstance(cmd, str) else ""
     return ""
-
-
-def profiles_in_command(cmd: str) -> set[str]:
-    """셸 명령에서 `hermes [옵션] -p|--profile <프로필> … chat|-z|--oneshot` 조각의 프로필 집합.
-
-    옵션 순서는 자유("hermes --yolo -p writer chat", "-p=writer", "-p writer -z …").
-    """
-    found: set[str] = set()
-    for seg in _SEGMENT.split(cmd or ""):
-        head = _HERMES_HEAD.match(seg)
-        if not head:
-            continue
-        rest = head.group(1)
-        prof = _PROFILE_OPT.search(rest)
-        if prof and _ASK_MODE.search(rest) and not _HELP.search(rest):
-            found.add(prof.group(1))
-    return found
 
 
 def consulted_from_tool(tool_name: Any, args: Any, status: Any = "ok") -> set[str]:
@@ -111,21 +105,22 @@ def _mentions(sentence: str) -> list[tuple[str, re.Match]]:
     hits = []
     for profile, patterns in _ALIASES.items():
         for pat in patterns:
-            m = pat.search(sentence)
-            if m:
-                hits.append((profile, m))
-                break
+            hits.extend((profile, m) for m in pat.finditer(sentence))
     return hits
 
 
 def _is_claim(sentence: str, match: re.Match) -> bool:
-    if _FAILURE.search(sentence):
-        return False
-    if _LABEL_TAIL.match(sentence[match.end():]):
+    after = sentence[match.end():]
+    if _LABEL.match(after) or _HEADER.match(after):
         return True
-    if not _REPORT.search(sentence):
+    if _FAILURE.search(sentence) or _NEGATION.search(sentence) or _OFFER.search(sentence):
         return False
-    return not (_FUTURE.search(sentence) and not _PAST.search(sentence))
+    if _USER_QUOTE.search(sentence) or _QUESTION.search(sentence.strip()):
+        return False
+    window = after[:_WINDOW]
+    if _STRONG.search(window) or _ACCORDING.search(sentence[:match.start()]):
+        return True
+    return bool(_WEAK.search(window)) and not _FUTURE.search(sentence)
 
 
 def claimed_profiles(text: Any) -> set[str]:
@@ -133,9 +128,10 @@ def claimed_profiles(text: Any) -> set[str]:
     if not isinstance(text, str):
         return set()
     claims: set[str] = set()
-    for sentence in _SENTENCE.split(text[:_MAX_TEXT]):
+    for raw in _SENTENCE.split(text[:_MAX_TEXT]):
+        sentence = _MARKUP.sub("", raw)
         for profile, m in _mentions(sentence):
-            if _is_claim(sentence, m):
+            if profile not in claims and _is_claim(sentence, m):
                 claims.add(profile)
     return claims
 
