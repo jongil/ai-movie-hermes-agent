@@ -84,7 +84,7 @@ def test_non_string_text_is_ignored():
 def test_guard_appends_notice_and_keeps_original():
     text = "**Trend Researcher:** 금리 인하는 자산에 직결됩니다."
     out = g.guard_response(text, set())
-    assert out.startswith(text) and "trend-researcher 협의 호출 기록이 없습니다" in out
+    assert out == text + "\n\n※ 이번 대화에서 trend-researcher 호출 기록은 없습니다."
     assert g.guard_response(text, {"trend-researcher"}) is None
 
 
@@ -105,7 +105,7 @@ def _clean_state():
 def test_hooks_flag_unbacked_claim():
     plugin.on_pre_llm_call(session_id="s1", conversation_history=[])
     out = plugin.on_transform_llm_output(response_text="writer 의견: 구성 좋음.", session_id="s1")
-    assert out and "writer 협의 호출 기록이 없습니다" in out
+    assert out and out.endswith("※ 이번 대화에서 writer 호출 기록은 없습니다.")
 
 
 def test_hooks_accept_this_turn_tool_call():
@@ -272,7 +272,7 @@ def test_queue_and_wait_sentences_not_flagged(text):
     ("seo-director가 제목을 골라줬어요.", {"seo-director"}),
     ("트렌드 리서처는 이 주제가 핫하다고 했어요.", {"trend-researcher"}),
     ("Writer responded with a draft.", {"writer"}),
-    ("trend-researcher 분석 결과, 30대 관심이 높습니다.", {"trend-researcher"}),
+    ("trend-researcher 분석 결과, 30대 관심이 높습니다.", set()),  # "분석 결과"는 파일명에도 붙어 강한 신호에서 뺐다(5차 리뷰)
 ])
 def test_third_review_fabrications_flagged(text, want):
     assert g.claimed_profiles(text) == want
@@ -313,3 +313,36 @@ def test_negation_does_not_eat_jean():
     # "제안했"의 "안했"을 부정("안 했")으로 오인하던 문제
     assert g.claimed_profiles("writer가 A안을 제안했습니다.") == {"writer"}
     assert g.claimed_profiles("writer 협의는 안 했습니다.") == set()
+
+
+# --- 5차 리뷰(f787233) 반영 + 사용자 결정: 고지는 사실만 ---
+
+@pytest.mark.parametrize("text", [
+    "writer: done",
+    "작가: 대본 생성 대기 중",
+    "writer 분석 결과: 완료",
+    "writer와 협의하여 대본을 큐에 등록했습니다.",
+    "writer와 협의해서 대본 요청을 큐에 넣었습니다.",
+    "writer가 제안했던 주제는 큐에 있습니다.",
+    "작가가 알려준 경로에 저장했습니다.",
+    "writer가 작성한 분석 결과 파일은 outputs/에 있습니다.",
+    "trend-researcher 분석 결과 파일이 생성되었습니다.",
+    "Writer said nothing yet.",
+    "writer says the draft is queued",
+    "리서처와 협의한 결과를 보시려면 요청하세요.",
+])
+def test_fifth_review_honest_sentences(text):
+    assert g.claimed_profiles(text) == set()
+
+
+def test_notice_is_factual_only():
+    assert g.notice(["writer", "seo-director"]) == "\n\n※ 이번 대화에서 writer, seo-director 호출 기록은 없습니다."
+
+
+@pytest.mark.parametrize("text,want", [
+    ("**작가(writer)**:\n도입부를 줄이세요.", {"writer"}),
+    ("**Writer:**\n- 도입부를 줄이세요.", {"writer"}),
+    ("Writer: 도입부가 길어서 시청자가 이탈할 수 있으니 줄이세요", {"writer"}),
+])
+def test_label_header_forms_still_flagged(text, want):
+    assert g.claimed_profiles(text) == want

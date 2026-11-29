@@ -14,10 +14,13 @@
   ① 라벨 인용("**Writer:**", "작가(writer) 의견:", "[seo-director 제안]")
   ② 이름 바로 뒤(16자 이내)의 명확한 과거 보고("와 협의한 결과", "에게 물어보니", "가 알려준",
      "'s input", "가 제안했습니다")
-  ③ "와 협의하여/협의해서 … 했습니다"(과거 어미, 예정 어미 없음)
+  ③ "와 협의하여/협의해서 … 도출/결정/정리했습니다"(산출 동사 과거형, 예정 어미 없음)
   ④ 영어 "according to <이름>"
   단 ②~④는 부정("협의 없이"), 가능·제안("~할 수 있습니다", "원하시면"), 질문, 사용자 말 인용,
-  오류 설명 문장이면 제외한다. 대신 "writer의 의견을 바탕으로 정리했습니다" 같은 약한 날조는 놓친다.
+  오류 설명, 큐·산출물·상태 문맥(큐·등록·파일·경로·pending·done) 문장이면 제외한다. 접미어 없는
+  "이름:" 라벨은 본문이 10자 이상이고 상태 문맥이 아닐 때만 인정한다("writer: done" 제외).
+- 고지 문구는 사실만 말한다: "※ 이번 대화에서 writer 호출 기록은 없습니다." 판정이 틀려도 참인 문장이다
+  (리뷰 5회 중 3회가 합성 문장 오탐이라 사용자가 결정, 2026-11-29). 대신 "writer의 의견을 바탕으로 정리했습니다" 같은 약한 날조는 놓친다.
 """
 from __future__ import annotations
 
@@ -37,25 +40,30 @@ _MARKUP = re.compile(r"[*`\[\]_#>]")
 _SENTENCE = re.compile(r"(?<=[.!?。])\s+|\n+")
 _MAX_TEXT = 20000
 
-# 라벨: 이름 (괄호 별칭)? (의견|생각…)? 뒤에 콜론
-_LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|보고|"
-                    r"input|view|opinion|take|feedback)?\s*[:：]", re.I)
+# 라벨: 이름 (괄호 별칭)? (의견|생각…)? 뒤에 콜론. 접미어가 있으면 강한 라벨
+_LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?P<suffix>'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|"
+                    r"보고|input|view|opinion|take|feedback)?\s*[:：](?P<body>.*)$", re.I)
 # 머리말: "[seo-director 제안]", "seo-director's input" 처럼 이름+보고 명사만 있는 줄
 _HEADER = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+)?(?:의견|제안|피드백|조언|분석|input|"
                      r"opinion|feedback|suggestions?)\s*$", re.I)
 # 이름 바로 뒤 보고 표현. strong = 과거 사실 보고(예정 어미가 있어도 주장)
 _STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|상의했|상의한|따르면|물어봤|물어본|물어보니|"
                      r"알려준|알려줬|말했|말하길|라고\s*(?:했|합니다|하네요)|다고\s*했|래요|답변이\s*왔|"
-                     r"골라\s*줬|제안했|추천했|분석\s*결과|'s\s+input|says|said|told|responded|replied)", re.I)
-# "와 협의하여 … 했습니다": 협의했다고 명시한 과거 보고. 예정 어미가 있으면 제외
+                     r"골라\s*줬|제안했|추천했|'s\s+input|says|said|told|responded|replied)", re.I)
+# "와 협의하여 … 도출했습니다": 협의로 무언가를 만들어 냈다는 과거 보고만. 예정 어미가 있으면 제외
 _CONSULTED_VERB = re.compile(r"(협의하여|협의해서|협의해)")
-_PAST_END = re.compile(r"(했습니다|했어요|했고|했으며|였습니다|었습니다|았습니다)")
+_OUTPUT_PAST = re.compile(r"(도출|결정|정리|확정|선정|구성|선택)(했|하였)")
+# 큐·산출물·상태 문맥("writer: done", "협의하여 큐에 등록했습니다", "알려준 경로에 저장")은 보고가 아니다
+_STATUS_CTX = re.compile(r"(큐|등록|넣었|저장|파일|경로|대기|완료|생성|pending|done|queued|queue|"
+                         r"in_progress|error|status|성공)", re.I)
+_LABEL_MIN_BODY = 10  # 접미어 없는 "이름:" 라벨은 본문이 이 길이 이상일 때만 인용으로 본다
 # 대괄호 머리말 "[seo-director 제안]", "[트렌드 리서처 의견]" — 마크업 제거 전에 본다
 _BRACKET = re.compile(r"\[([^\]\n]{1,40})\]")
 _ACCORDING = re.compile(r"according\s+to\s*$", re.I)
 _NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|(?<![가-힣])안\s*했|하지\s*않|아직|생략|"
-                       r"\bnot\b|\bno\b|without)", re.I)
+                       r"\bnot\b|\bno\b|without|nothing|never|\bnone\b)", re.I)
 _OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|하려면|구하려면|"
+                    r"보시려면|보려면|싶으시면|요청하세요|말씀해|"
                     r"\bcan\b|\bcould\b|\bwould\b|if\s+you)", re.I)
 _USER_QUOTE = re.compile(r"(사용자|말씀하신|요청하신|원하신다고|물어보셨|질문하신)")
 _QUESTION = re.compile(r"(\?|나요|까요|습니까)\s*$")
@@ -118,18 +126,32 @@ def _mentions(sentence: str) -> list[tuple[str, re.Match]]:
     return hits
 
 
+def _is_label_claim(after: str) -> bool:
+    if _HEADER.match(after):
+        return True
+    label = _LABEL.match(after)
+    if not label:
+        return False
+    body = label.group("body").strip()
+    # 접미어("의견:")·괄호 별칭("작가(writer):")·빈 본문(다음 줄에 인용이 오는 머리말 줄)은 인용 라벨
+    if label.group("suffix") or after.lstrip().startswith("(") or not body:
+        return True
+    # "writer: done", "작가: 대기 중" 같은 상태 표시는 제외
+    return len(body) >= _LABEL_MIN_BODY and not _STATUS_CTX.search(body) and not _FAILURE.search(body)
+
+
 def _is_claim(sentence: str, match: re.Match) -> bool:
     after = sentence[match.end():]
-    if _LABEL.match(after) or _HEADER.match(after):
+    if _is_label_claim(after):
         return True
     if _FAILURE.search(sentence) or _NEGATION.search(sentence) or _OFFER.search(sentence):
         return False
-    if _USER_QUOTE.search(sentence) or _QUESTION.search(sentence.strip()):
+    if _USER_QUOTE.search(sentence) or _QUESTION.search(sentence.strip()) or _STATUS_CTX.search(sentence):
         return False
     window = after[:_WINDOW]
     if _STRONG.search(window) or _ACCORDING.search(sentence[:match.start()]):
         return True
-    return bool(_CONSULTED_VERB.search(window) and _PAST_END.search(sentence)
+    return bool(_CONSULTED_VERB.search(window) and _OUTPUT_PAST.search(sentence)
                 and not _FUTURE.search(sentence))
 
 
@@ -156,9 +178,8 @@ def unbacked(text: Any, consulted: Iterable[str]) -> list[str]:
 
 
 def notice(profiles: list[str]) -> str:
-    names = ", ".join(profiles)
-    return (f"\n\n※ 이번 대화에서 {names} 협의 호출 기록이 없습니다. "
-            f"위의 {names} 의견은 디렉터가 직접 작성한 내용입니다.")
+    """사실만 말한다(사용자 결정 2026-11-29). 판정이 틀려도 문구 자체는 항상 참이다."""
+    return f"\n\n※ 이번 대화에서 {', '.join(profiles)} 호출 기록은 없습니다."
 
 
 def guard_response(text: Any, consulted: Iterable[str]) -> str | None:
