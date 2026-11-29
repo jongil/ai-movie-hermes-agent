@@ -4,11 +4,14 @@
 현재 LoRA가 이 형태로 출력하므로 "LoRA 원출력형" 샘플로 그대로 쓴다.
 """
 import os
+import re
+
+import pytest
 
 from script_guard import (
     CLOSING, CLOSING_PENULT, CLOSING_RITUAL, LEGACY_CLOSING, LEGACY_PENULT,
     detect_degenerate, ensure_closing, finalize_script, format_violations,
-    is_publishable, needs_retry, strip_closing_tail,
+    is_publishable, needs_retry, removed_tail_ritual, strip_closing_tail,
 )
 
 _FIX = os.path.join(os.path.dirname(__file__), "fixture_good.txt")
@@ -219,3 +222,129 @@ def test_ensure_closing_keeps_body_sentence_on_signoff_line():
     out = ensure_closing(BODY + "\n이번 주에 꼭 확인해보세요. 감사합니다.")
     assert "이번 주에 꼭 확인해보세요." in out
     assert out.endswith(CLOSING_RITUAL)
+
+
+# ---------- 실측 LoRA 꼬리 회귀 (2026-11-29 GPU 실측 3팔×6주제×2후보 = 36개) ----------
+# 픽스처 = 각 후보 LoRA 원출력의 끝 10줄. 옛 슬로건 변형·사인오프 변형·면책 변형이 섞여 있다.
+_TAILS_FIX = os.path.join(os.path.dirname(__file__), "fixture_lora_tails.txt")
+
+
+def _load_real_tails():
+    raw = open(_TAILS_FIX, encoding="utf-8").read()
+    out = []
+    for blk in raw.split("\n=====\n"):
+        head, _, body = blk.strip().partition("\n")
+        out.append((head.lstrip("# ").strip(), body))
+    return out
+
+
+REAL_TAILS = _load_real_tails()
+# 최종본 꼬리에 남으면 안 되는 옛 의식 흔적(구현과 별개로 손으로 적은 목록).
+# 본문의 "~챙겨갑시다" 같은 할아버지 어미는 의식이 아니다 → 가드가 아니라 validate가 표면화
+_RESIDUE_RE = re.compile(
+    r"복잡한 세상[, ][^.\n]*갑시다|찾아뵙겠|찾겠습니다|임한수|나 임|유익한 이야기|전문가[는가] 아닙|판단은 여러분"
+    r"|최종 (?:판단|결정)은|참고용|정리한 것일? ?뿐|바탕으로 정리한|전달할 뿐"
+)
+
+
+def test_real_tail_fixture_has_all_candidates():
+    assert len(REAL_TAILS) == 36
+
+
+@pytest.mark.parametrize("label,tail", REAL_TAILS, ids=[t[0] for t in REAL_TAILS])
+def test_real_lora_tail_leaves_single_ritual_and_no_residue(label, tail):
+    out = ensure_closing(BODY + "\n\n" + tail)
+    assert out.endswith(CLOSING_RITUAL)
+    assert out.count(CLOSING) == 1
+    assert out.count(CLOSING_PENULT) == 1
+    assert out.startswith(BODY)  # 꼬리 정리가 본문까지 파먹지 않는다
+    zone = out[len(BODY):-len(CLOSING_RITUAL)]
+    assert not _RESIDUE_RE.search(zone), zone
+
+
+@pytest.mark.parametrize("label,tail", REAL_TAILS, ids=[t[0] for t in REAL_TAILS])
+def test_real_lora_tail_is_idempotent(label, tail):
+    once = ensure_closing(BODY + "\n\n" + tail)
+    assert ensure_closing(once) == once
+
+
+def test_ensure_closing_strips_ritual_above_body_lines_in_tail_zone():
+    # 면책이 꼬리 맨 끝이 아니라 본문 두 줄 위에 있어도 지우고, 본문 두 줄은 남긴다
+    tail = ("저는 전문가는 아닙니다.\n"
+            "오늘 한 이야기는 제가 찾은 자료들을 정리한 것일 뿐입니다.\n"
+            "최종 판단은 여러분이 하셔야 합니다.\n"
+            "다만 데이터를 바탕으로 차분하게 생각해 보시는 것은 권합니다.\n"
+            "큰 그림을 보는 습관이 복잡한 세상에서 자신을 지키는 힘이 됩니다.")
+    out = ensure_closing(BODY + "\n\n" + tail)
+    assert "다만 데이터를 바탕으로 차분하게 생각해 보시는 것은 권합니다." in out
+    assert "큰 그림을 보는 습관이 복잡한 세상에서 자신을 지키는 힘이 됩니다." in out
+    assert "전문가는 아닙니다" not in out
+    assert "정리한 것일 뿐" not in out
+    assert "최종 판단은" not in out
+
+
+def test_ensure_closing_strips_slogan_paraphrase():
+    for slogan in ("복잡한 세상, 제대로 알고 살아갑시다.", "복잡한 세상 제대로 살아갑시다.",
+                   "복잡한 세상, 제대로 알아가며 살아가자는 뜻입니다.",
+                   "복잡한 세상, 그대로 살지 않겠다는 마음으로."):
+        out = ensure_closing(BODY + "\n" + slogan)
+        assert slogan not in out, slogan
+        assert out.count("복잡한 세상") == BODY.count("복잡한 세상") + 1
+
+
+def test_ensure_closing_keeps_body_line_starting_with_slogan_words():
+    # "복잡한 세상이지만 …" 같은 본문 문장은 의식이 아니다
+    line = "복잡한 세상이지만 제대로 알고 있으면 겁낼 일이 줄어듭니다."
+    out = ensure_closing(BODY + "\n" + line)
+    assert line in out
+
+
+def test_ensure_closing_strips_signoff_name_variants():
+    for signoff in ("나 임이 다음에 또 유익한 이야기 가지고 찾겠습니다.",
+                    "나 임선호 다음에 또 유익한 이야기 가지고 찾아뵙겠습니다.",
+                    "임한수였습니다."):
+        out = ensure_closing(BODY + "\n" + signoff)
+        assert signoff not in out, signoff
+
+
+# ---------- 과삭제 방지: 의식 단어가 들어 있어도 정상 본문 문장은 남는다 (리뷰 재현 입력) ----------
+BODY_SENTENCES_WITH_RITUAL_WORDS = [
+    "이 표는 참고용으로 쓰기 좋습니다.",
+    "최종 결정은 다음 금통위에서 나옵니다.",
+    "임한수 의원은 법안을 발의했습니다.",
+    "유익한 이야기 가지고 왔다는 말이 있지만 사실은 다릅니다.",
+    "뉴스는 참고만 해도 됩니다.",
+    "정부가 발표한 내용을 바탕으로 정리한 내용입니다.",
+    "언론은 사실을 전달할 뿐입니다.",
+    "판단은 여러분이 하시고, 우선 금리부터 보세요.",
+    "오늘 한 이야기가 여러분의 판단에 도움이 되었으면 합니다.",
+    "다음에 은행에 가시면 금리 인하 요구권부터 찾아보세요.",
+]
+
+
+@pytest.mark.parametrize("sentence", BODY_SENTENCES_WITH_RITUAL_WORDS)
+def test_body_sentence_with_ritual_words_survives_in_tail_zone(sentence):
+    text = BODY + "\n\n" + sentence + "\n그래서 대출 계획을 점검해보세요."
+    out = ensure_closing(text)
+    assert sentence in out
+    assert removed_tail_ritual(text) == []
+
+
+def test_body_sentence_survives_next_to_real_ritual():
+    text = BODY + "\n최종 결정은 다음 금통위에서 나옵니다.\n판단은 여러분이 하시는 겁니다.\n" + LEGACY_PENULT
+    out = ensure_closing(text)
+    assert "최종 결정은 다음 금통위에서 나옵니다." in out
+    assert "판단은 여러분이 하시는 겁니다." not in out
+    # 맨 끝 옛 penult 줄은 앵커 단계(strip_closing_tail)에서 빠지고, 구역 제거 목록에는 면책만 남는다
+    assert removed_tail_ritual(text) == ["판단은 여러분이 하시는 겁니다."]
+
+
+def test_blank_lines_outside_tail_zone_untouched():
+    para = "문단 하나입니다.\n\n\n\n문단 둘입니다."
+    out = ensure_closing(para + "\n\n" + BODY)
+    assert out.startswith(para)
+
+
+def test_removed_tail_ritual_lists_real_tail_rituals():
+    removed = removed_tail_ritual(BODY + "\n\n" + REAL_TAILS[0][1])
+    assert removed == ["나는 임한수, 다음에 또 유익한 이야기 가지고 찾아뵙겠습니다."]

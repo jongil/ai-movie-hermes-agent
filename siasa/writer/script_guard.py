@@ -30,12 +30,31 @@ FENCE_RE = re.compile(r"^\s*```.*$", re.MULTILINE)
 HEADER_RE = re.compile(r"(?m)^\s{0,3}#")
 ARABIC_RE = re.compile(r"[0-9]")
 
-# 클로징 직전에 모델이 붙이는 사인오프(정식·패러프레이즈)
-_SIGNOFF_RE = re.compile(r"(찾아뵙겠|읽어갑시다|찾아올게요|읽어가요)|^\s*감사합니다[.!]?\s*$")
-# 클로징 직전 면책 줄(임한수 시기 의식 면책 + 새 지침 면책 문구). 꼬리 구역에서만 벗긴다.
-_TAIL_DISCLAIMER_RE = re.compile(
-    r"전문가[는가] 아닙|자료를 바탕으로 정리한 것|판단은 여러분|밝혀둡니다|투자 권유가 아닙|투자를 권유"
+# 아래 정규식은 꼬리 구역(_TAIL_ZONE_LINES)의 **문장 하나 전체 모양**에만 맞춘다.
+# 의식 단어("참고용"·"최종 결정은"·"임한수")가 들어간 정상 본문 문장은 지우지 않는다.
+# 문구 목록은 2026-11-29 GPU 실측 36후보의 LoRA 원출력 꼬리에서 모았다(fixture_lora_tails.txt).
+_END = r"[.!]?\s*$"
+# 사인오프: "다음에 … 찾아뵙겠습니다"류, "나/저 임○ …", "임한수였습니다", 단독 "감사합니다"
+_SIGNOFF_RE = re.compile(
+    r"(?:다음에|나중에)[^.!?]*(?:찾아뵙겠|찾아올게요|찾아오겠|찾겠습니다)"
+    r"|^\s*(?:나|나는|저|저는)\s+임\S*"
+    r"|^\s*임한수였습니다" + _END
+    + r"|^\s*감사합니다" + _END
 )
+# 옛 슬로건 변형("복잡한 세상, 제대로 알고 살아갑시다" 등). "복잡한 세상이지만 …" 본문 문장은 제외
+_SLOGAN_RE = re.compile(r"^\s*복잡한 세상[, ][^.!?]*(?:갑시다|가자는 뜻입니다|마음으로|읽어가요)")
+# 면책: 주어가 "오늘 한 이야기/드린 말씀"인 면책, 시청자에게 판단을 넘기는 맺음 문장, 화자 자기 면책
+_TAIL_DISCLAIMER_RE = re.compile(
+    r"^\s*오늘\s*(?:한|드린|말씀드린|이야기한|전해드린)?\s*(?:이야기|말씀|내용)[은는이가도]"
+    r"[^.!?]*(?:참고(?:용|만|하실)|정리한 (?:것|내용)|판단은|주장이 아닙|권유가 아닙)"
+    r"|^[^.!?]{0,15}판단은\s*여러분[^.!?]*(?:몫입니다|겁니다|맞습니다|좋습니다|하셔야 합니다)" + _END
+    + r"|^\s*(?:저는|나는|제가)[^.!?]*(?:전문가[는가] 아닙|전달할 뿐)"
+    r"|정리한 것일? ?뿐입니다" + _END
+    + r"|참고만 해\s*주시기 바랍니다" + _END
+    + r"|(?:라는|하라는) 권유가 아닙니다" + _END
+    + r"|투자 권유가 아닙|투자를 권유하|밝혀둡니다" + _END
+)
+_TAIL_ZONE_LINES = 8
 
 
 def _clean(text: str) -> str:
@@ -102,30 +121,67 @@ _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def _is_ritual_sentence(sentence: str) -> bool:
-    return bool(_SIGNOFF_RE.search(sentence) or _TAIL_DISCLAIMER_RE.search(sentence))
+    return bool(_SIGNOFF_RE.search(sentence) or _SLOGAN_RE.search(sentence)
+                or _TAIL_DISCLAIMER_RE.search(sentence))
+
+
+def _strip_ritual_in_zone(lines: list[str], removed: list[str]) -> list[str]:
+    """끝 _TAIL_ZONE_LINES 줄 안에서 의식 문장만 뺀 새 줄 목록. 같은 줄의 본문 문장은 남긴다.
+
+    뺀 문장은 removed에 순서대로 덧붙인다. 빈 줄 정리는 구역과 그 바로 앞 한 줄에만 한다.
+    """
+    nonempty = [i for i, ln in enumerate(lines) if ln.strip()]
+    if not nonempty:
+        return []
+    start = nonempty[-_TAIL_ZONE_LINES:][0]
+    head, out = lines[:start], []
+    for ln in lines[start:]:
+        sentences = [s for s in _SENT_SPLIT_RE.split(ln.strip()) if s.strip()]
+        kept = [s for s in sentences if not _is_ritual_sentence(s)]
+        removed.extend(s.strip() for s in sentences if _is_ritual_sentence(s))
+        if len(kept) == len(sentences):
+            out.append(ln)
+        elif kept:
+            out.append(" ".join(kept))
+    if head:
+        return head[:-1] + _collapse_blank_runs(head[-1:] + out)
+    return _collapse_blank_runs(out)
+
+
+def _collapse_blank_runs(lines: list[str]) -> list[str]:
+    """줄을 뺀 자리에 생긴 연속 빈 줄을 하나로 줄이고 끝 빈 줄을 없앤다."""
+    out: list[str] = []
+    for ln in lines:
+        if not ln.strip() and out and not out[-1].strip():
+            continue
+        out.append(ln)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _strip_tail_ritual(body: str) -> tuple[str, list[str]]:
+    """본문 끝 구역의 사인오프·옛 슬로건·면책 문장을 벗기고 (본문, 뺀 문장 목록)을 돌려준다.
+
+    끝 _TAIL_ZONE_LINES 줄을 문장 단위로 보고 의식 문장만 뺀다(본문 문장은 남김).
+    뺀 만큼 구역이 위로 올라가므로, 더 뺄 것이 없을 때까지 되풀이한다(멱등 보장).
+    """
+    lines = body.rstrip().splitlines()
+    removed: list[str] = []
+    while True:
+        stripped = _strip_ritual_in_zone(lines, removed)
+        if stripped == lines:
+            return "\n".join(lines).rstrip(), removed
+        lines = stripped
 
 
 def _strip_tail_ritual_lines(body: str) -> str:
-    """본문 끝의 사인오프·면책 문장을 벗긴다.
+    return _strip_tail_ritual(body)[0]
 
-    끝 줄부터 문장 단위로 본다. 의식 문장만 빼고, 같은 줄의 본문 문장은 남긴다.
-    본문 문장이 남는 줄을 만나면 멈춘다. 빈 줄은 건너뛴다.
-    """
-    lines = body.rstrip().splitlines()
-    while lines:
-        last = lines[-1].strip()
-        if not last:
-            lines.pop()
-            continue
-        sentences = [s for s in _SENT_SPLIT_RE.split(last) if s.strip()]
-        kept = [s for s in sentences if not _is_ritual_sentence(s)]
-        if len(kept) == len(sentences):
-            break
-        if kept:
-            lines = lines[:-1] + [" ".join(kept)]
-            break
-        lines.pop()
-    return "\n".join(lines).rstrip()
+
+def removed_tail_ritual(text: str) -> list[str]:
+    """ensure_closing이 꼬리 구역에서 지우는 문장 목록(관측·검수용). 앵커·penult 줄은 제외."""
+    return _strip_tail_ritual(strip_closing_tail(text))[1]
 
 
 def ensure_closing(text: str) -> str:
