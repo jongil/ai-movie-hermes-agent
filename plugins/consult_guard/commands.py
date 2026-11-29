@@ -63,6 +63,9 @@ def _parse_hermes_args(args: list[str]) -> str | None:
         if tok.startswith(("-p=", "--profile=")):
             profile, i = tok.split("=", 1)[1], i + 1
             continue
+        if tok.startswith("-p") and tok[2:] in PROFILE_NAMES:  # argparse 붙여쓰기 "-pwriter"
+            profile, i = tok[2:], i + 1
+            continue
         if tok in _ASK_OPTS:
             ask, i = True, i + 2  # 다음 토큰은 프롬프트
             continue

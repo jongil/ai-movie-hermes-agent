@@ -247,3 +247,36 @@ def test_more_fabrications_flagged(text, want):
 ])
 def test_command_wrappers_and_quoting(cmd, want):
     assert g.consulted_from_tool("terminal", {"command": cmd}, "ok") == want
+
+
+# --- 3차 리뷰(adaa741) 반영: 큐 등록·대기 문구 오탐 / 놓치던 날조 ---
+
+@pytest.mark.parametrize("text", [
+    "큐에 등록했습니다. writer가 작성하면 결과를 알려드립니다.",
+    "writer에 요청을 보냈고 결과를 기다리는 중입니다.",
+    "writer가 대본을 완성하면 결과 파일 위치를 안내드릴게요.",
+    "트렌드 리서처가 필요하다고 판단했습니다.",
+    "다음은 seo-director 제안 받을게요.",
+    "작가 협의는 생략했고 제 의견입니다.",
+    "작가 의견을 구하려면 말씀해 주세요.",
+])
+def test_queue_and_wait_sentences_not_flagged(text):
+    assert g.claimed_profiles(text) == set()
+
+
+@pytest.mark.parametrize("text,want", [
+    ("작가에게 물어보니 도입부를 줄이자고 합니다.", {"writer"}),
+    ("작가와 상의했는데 구성은 이대로 가도 됩니다.", {"writer"}),
+    ("작가 측에서 이런 답변이 왔습니다.", {"writer"}),
+    ("트렌드 리서처 보고: 검색량이 늘었습니다.", {"trend-researcher"}),
+    ("seo-director가 제목을 골라줬어요.", {"seo-director"}),
+    ("트렌드 리서처는 이 주제가 핫하다고 했어요.", {"trend-researcher"}),
+    ("Writer responded with a draft.", {"writer"}),
+    ("trend-researcher 분석 결과, 30대 관심이 높습니다.", {"trend-researcher"}),
+])
+def test_third_review_fabrications_flagged(text, want):
+    assert g.claimed_profiles(text) == want
+
+
+def test_attached_profile_option():
+    assert g.consulted_from_tool("terminal", {"command": "hermes -pwriter chat -q x"}, "ok") == {"writer"}

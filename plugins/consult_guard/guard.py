@@ -10,7 +10,8 @@
 - 이전 턴 협의도 인정: 세션 history에 남은 협의 호출까지 합친다("앞서 writer가 제안한 대로").
 - 주장 판정: 가장 큰 피해는 정직한 답변에 고지가 잘못 붙는 것이라 좁게 잡는다.
   ① 라벨 인용("**Writer:**", "작가(writer) 의견:", "[seo-director 제안]")
-  ② 이름 바로 뒤(16자 이내)의 보고 표현("와 협의한 결과", "의 의견", "가 알려준", "'s input")
+  ② 이름 바로 뒤(16자 이내)의 보고 표현("와 협의한 결과", "의 의견", "가 알려준", "'s input").
+     과거 사실 보고(strong)는 예정 어미가 있어도 주장, 그 밖(weak)은 예정·조건·대기 문장이면 제외
   ③ 영어 "according to <이름>"
   단 ②·③은 부정("협의 없이", "아직 없습니다"), 가능·제안("~할 수 있습니다", "원하시면"), 질문,
   사용자 말 인용, 오류 설명 문장이면 제외하고, 예정 문장("협의하겠습니다")은 과거 보고 표현이
@@ -35,24 +36,28 @@ _SENTENCE = re.compile(r"(?<=[.!?。])\s+|\n+")
 _MAX_TEXT = 20000
 
 # 라벨: 이름 (괄호 별칭)? (의견|생각…)? 뒤에 콜론
-_LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|"
+_LABEL = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+\w+|의견|생각|판단|제안|피드백|조언|분석|보고|"
                     r"input|view|opinion|take|feedback)?\s*[:：]", re.I)
 # 머리말: "[seo-director 제안]", "seo-director's input" 처럼 이름+보고 명사만 있는 줄
 _HEADER = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+)?(?:의견|제안|피드백|조언|분석|input|"
                      r"opinion|feedback|suggestions?)\s*$", re.I)
 # 이름 바로 뒤 보고 표현. strong = 과거 사실 보고(예정 어미가 있어도 주장)
-_STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|따르면|물어봤|물어본|알려준|알려줬|"
-                     r"말했|말하길|라고\s*(?:했|합니다|하네요)|래요|결과|'s\s+input|says|said|told)", re.I)
-_WEAK = re.compile(r"(협의하여|협의해|의견|제안|조언|피드백|생각|판단|추천|suggest|recommend|thinks|"
-                   r"believes|input)", re.I)
+_STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|상의했|상의한|따르면|물어봤|물어본|물어보니|"
+                     r"알려준|알려줬|말했|말하길|라고\s*(?:했|합니다|하네요)|다고\s*했|래요|답변이\s*왔|"
+                     r"골라\s*줬|분석\s*결과|'s\s+input|says|said|told|responded|replied)", re.I)
+# 약한 보고 표현: 예정·조건·대기 문장이면 주장으로 보지 않는다
+_WEAK = re.compile(r"(협의하여|협의해|의견|제안|조언|피드백|의\s*생각|의\s*판단|추천|결과|suggest|"
+                   r"recommend|thinks|believes|input)", re.I)
 _ACCORDING = re.compile(r"according\s+to\s*$", re.I)
-_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|안\s*했|하지\s*않|아직|"
+_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|안\s*했|하지\s*않|아직|생략|"
                        r"\bnot\b|\bno\b|without)", re.I)
-_OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|"
+_OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|하려면|구하려면|"
                     r"\bcan\b|\bcould\b|\bwould\b|if\s+you)", re.I)
 _USER_QUOTE = re.compile(r"(사용자|말씀하신|요청하신|원하신다고|물어보셨|질문하신)")
 _QUESTION = re.compile(r"(\?|나요|까요|습니까)\s*$")
-_FUTURE = re.compile(r"(겠습니다|겠어요|겠다|할게요|볼게요|드릴게요|예정|will\b|going\s+to)", re.I)
+# 예정·조건·대기("작성하면 결과를 알려드립니다", "결과를 기다리는 중", "제안 받을게요")
+_FUTURE = re.compile(r"(겠습니다|겠어요|겠다|ㄹ게요|할게요|볼게요|드릴게요|받을게요|예정|하면|되면|끝나면|"
+                     r"나오면|완성하면|기다리|대기\s*중|알려드|안내드|will\b|going\s+to)", re.I)
 # 오류 설명 속 언급("`writer` 단계에서 결과값을 받아오지 못함")은 협의 주장이 아니다
 _FAILURE = re.compile(r"(오류|실패|에러|error|503|받아오지|못했|못함|못하)", re.I)
 
