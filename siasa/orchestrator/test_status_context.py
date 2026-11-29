@@ -228,3 +228,26 @@ def test_pending_rows_get_not_started_warning(root):
 def test_no_pending_warning_without_pending_rows(tmp_path):
     _write_queue(tmp_path, [{"id": 1, "topic": "A주제", "status": "done"}])
     assert "주의:" not in sc.build_status_context(tmp_path)
+
+
+# --- 리뷰(a9a6da9) LOW 반영 ---
+
+@pytest.mark.parametrize("msg", [
+    "잘 하고 있어?", "작업 중이야?", "멈췄어?", "살아있어?", "제작 시작했어?", "멈춘거 아니지",
+    "지금 만드는 중이야?",
+])
+def test_low_review_status_questions_detected(msg):
+    assert sc.is_status_question(msg)
+
+
+def test_pending_warning_caps_ids(tmp_path):
+    _write_queue(tmp_path, [{"id": i, "topic": f"주제{i}", "status": "pending"} for i in range(1, 13)])
+    warn = next(l for l in sc.build_status_context(tmp_path).splitlines() if l.startswith("주의:"))
+    assert "id=12, 11, 10, 9, 8, 7, 6, 5 외 4건" in warn  # 표시 행처럼 최신 8개만
+
+
+def test_pending_warning_scoped_to_pending_ids(root):
+    _write_queue(root, [{"id": 7, "topic": "제작중 주제", "status": "in_progress"},
+                        {"id": 8, "topic": "대기 주제", "status": "pending"}])
+    warn = next(l for l in sc.build_status_context(root).splitlines() if l.startswith("주의:"))
+    assert "id=8" in warn and "7" not in warn and "in_progress" in warn  # in_progress는 해당 없음을 명시
