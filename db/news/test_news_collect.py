@@ -1,6 +1,9 @@
 """수집 오케스트레이션 테스트: 소스 검증·robots·실패 격리·스로틀·종단 실행 (가짜 HTTP)."""
 from http.client import IncompleteRead, InvalidURL
 import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -246,3 +249,62 @@ def test_parse_args_run_and_list():
     assert nc._parse_args(["run"]).cmd == "run"
     a = nc._parse_args(["list", "--hours", "6", "--limit", "3"])
     assert (a.cmd, a.hours, a.limit) == ("list", 6, 3)
+
+
+# ---- http_get 실제 동작 (localhost 서버) ----
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # 테스트 출력 조용히
+        pass
+
+    def do_GET(self):
+        if self.path == "/ftp-redirect":
+            self.send_response(302)
+            self.send_header("Location", "ftp://127.0.0.1/x")
+            self.end_headers()
+        elif self.path == "/drip":
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                for _ in range(1000):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        else:
+            body = b"<rss><channel></channel></rss>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+@pytest.fixture
+def local_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_http_get_reads_normal_response(local_server):
+    status, body = nc.http_get(f"{local_server}/ok", 5)
+    assert status == 200 and body.startswith(b"<rss>")
+
+
+def test_http_get_refuses_redirect_to_non_http_scheme(local_server):
+    # 기본 urllib은 ftp로 따라가서 접속 실패(OSError)가 난다. 거부 사유 메시지로 구분한다.
+    with pytest.raises(OSError, match="리다이렉트 거부"):
+        nc.http_get(f"{local_server}/ftp-redirect", 5)
+
+
+def test_http_get_enforces_total_read_deadline(local_server, monkeypatch):
+    monkeypatch.setattr(nc, "READ_DEADLINE_S", 0.5)
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        nc.http_get(f"{local_server}/drip", 5)
+    assert time.monotonic() - t0 < 3.0

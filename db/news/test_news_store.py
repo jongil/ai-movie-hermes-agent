@@ -43,6 +43,26 @@ def test_prune_drops_records_older_than_retention():
 
 def test_load_skips_corrupt_line_instead_of_failing(tmp_path):
     p = tmp_path / "a.jsonl"
-    p.write_text('{"url": "https://e.com/1", "title": "a", "fetched_at": "x"}\n{"url": "https://e.c\n',
-                 encoding="utf-8")
+    p.write_text('{"url": "https://e.com/1", "title": "a", "fetched_at": "2026-11-29T00:00:00+00:00"}\n'
+                 '{"url": "https://e.c\n', encoding="utf-8")
     assert [r["url"] for r in load(p)] == ["https://e.com/1"]
+
+
+def test_load_skips_wrong_shape_lines_and_invalid_utf8(tmp_path):
+    good = '{"url": "https://e.com/1", "title": "a", "fetched_at": "2026-11-29T00:00:00+00:00"}'
+    bad_lines = ["123", "null", "[1]", '{"a": 1}', '{"url": "https://e.com/2", "title": "b", "fetched_at": "x"}',
+                 '{"url": 5, "title": "c", "fetched_at": "2026-11-29T00:00:00+00:00"}']
+    p = tmp_path / "a.jsonl"
+    p.write_bytes(("\n".join(bad_lines) + "\n").encode() + b"\xff\xfe broken\n" + good.encode() + b"\n")
+    assert [r["url"] for r in load(p)] == ["https://e.com/1"]
+
+
+def test_load_clears_unparseable_published():
+    import json as _json
+    import tempfile
+    from pathlib import Path
+    d = Path(tempfile.mkdtemp())
+    p = d / "a.jsonl"
+    p.write_text(_json.dumps({"url": "https://e.com/1", "title": "a", "published": "garbage",
+                              "fetched_at": "2026-11-29T00:00:00+00:00"}) + "\n", encoding="utf-8")
+    assert load(p)[0]["published"] is None
