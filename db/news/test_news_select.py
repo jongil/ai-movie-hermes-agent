@@ -89,3 +89,18 @@ def test_build_issues_skips_malformed_articles():
            {**art("b2", "제목2", "연합뉴스", "c_b"), "source_name": None}]
     issues = ns.build_issues(PENSION + bad, NOW, hours=24)
     assert [i["cluster_id"] for i in issues] == ["c_p"]
+
+
+def test_build_issues_skips_articles_with_bad_timestamps():
+    bad = [{**art("t1", "제목", "연합뉴스", "c_t"), "published": "2026-11-28T22:00:00"},          # 시간대 없음
+           {**art("t2", "제목", "경향신문", "c_t"), "published": None, "fetched_at": None},          # 시각 없음
+           {**art("t3", "제목", "동아일보", "c_t"), "published": "어제"}]                           # 형식 불량
+    issues = ns.build_issues(PENSION + bad, NOW, hours=24)
+    assert [i["cluster_id"] for i in issues] == ["c_p"]
+
+
+def test_select_accepts_raw_list_with_bad_records():
+    raw = PENSION + STEEL + [{"title": "x"}, {**art("t1", "y", "연합뉴스", "c_y"), "fetched_at": "2026-11-28T22:00:00",
+                                              "published": None}]
+    picked = ns.select(raw, NOW, covered_titles=[], sent_cluster_ids=set(), top_n=5)
+    assert [i["cluster_id"] for i in picked] == ["c_p", "c_s"]

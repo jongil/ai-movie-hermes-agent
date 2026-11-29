@@ -30,13 +30,28 @@ def _when(rec: dict) -> datetime:
     return datetime.fromisoformat(rec.get("published") or rec["fetched_at"])
 
 
+def _usable(rec) -> bool:
+    """선별에 쓸 수 있는 기사인가: 필수 문자열 필드 + 시간대가 있는 시각(발행 또는 수집)."""
+    if not isinstance(rec, dict):
+        return False
+    if not all(isinstance(rec.get(k), str) and rec[k] for k in ("cluster_id", "source_name", "url", "title")):
+        return False
+    value = rec.get("published") or rec.get("fetched_at")
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
 def build_issues(articles: list[dict], now: str, hours: int) -> list[dict]:
     """최근 hours 안의 기사를 cluster_id로 묶어 이슈 목록을 만든다(언론사별 대표 기사 1개)."""
     cutoff = datetime.fromisoformat(now) - timedelta(hours=hours)
     groups: dict[str, list[dict]] = {}
     for a in articles:
-        if not all(isinstance(a.get(k), str) and a[k] for k in ("cluster_id", "source_name", "url", "title")):
-            continue                     # 형태가 깨진 기사는 건너뛴다(한 줄 때문에 매 회차 실패 알림이 나가지 않게)
+        if not _usable(a):
+            continue                     # 형태·시각이 깨진 기사는 건너뛴다(한 줄 때문에 매 회차 실패 알림이 나가지 않게)
         if _when(a) >= cutoff:
             groups.setdefault(a["cluster_id"], []).append(a)
     issues = []

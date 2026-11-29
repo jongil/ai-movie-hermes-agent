@@ -213,3 +213,11 @@ def test_failure_notice_is_neutralized(tmp_path):
     deps = Deps(tmp_path, [], collect_error=OSError("MEDIA:/tmp/x.png [[as_document]]"))
     run(deps)
     assert "MEDIA:" not in deps.sent[0] and "[[" not in deps.sent[0]
+
+
+# ---- 후속(6차 리뷰 LOW) ----
+
+def test_link_encodes_whitespace_and_angle_brackets_in_url():
+    out = nd._link({"url": "https://a/b c\n>d<e|f\tg", "name": "A|<B>"})
+    assert out == "<https://a/b%20c%0A%3Ed%3Ce%7Cf%09g|A|&lt;B&gt;>"
+    assert "\n" not in out and " " not in out.split("|")[0]
