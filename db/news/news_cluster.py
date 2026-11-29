@@ -1,8 +1,11 @@
-"""같은 사건을 다룬 기사 묶기 (제목 문자 bigram Jaccard, 단일 연결, 시간 창).
+"""같은 사건을 다룬 기사 묶기 (제목 문자 bigram Jaccard, 단일 연결, 시간 창, 증분).
 
 임계값 0.20은 2026-11-29 실제 RSS 9개 소스 제목 399건으로 보정했다: 0.20 이상 쌍은
 거의 전부 같은 사건(국민연금 202조, 동국제강 인사, GS 데이터센터 등)이었다.
 시간 창(48시간)은 며칠 간격으로 반복되는 제목("코스피 급등")이 하나로 엮이는 것을 막는다.
+
+증분: cluster_id가 이미 있는 기사끼리는 다시 비교하지 않는다(지난 실행에서 확정). 새 기사만
+전체와 비교하므로 비용은 O(새 기사 수 × 전체)다. 새 기사가 기존 묶음 둘에 모두 걸리면 둘을 합친다.
 """
 from __future__ import annotations
 
@@ -26,25 +29,42 @@ def _bigrams(text: str) -> set[str]:
     return {text[i:i + 2] for i in range(len(text) - 1)}
 
 
+def _jaccard(x: set[str], y: set[str]) -> float:
+    union = len(x | y)
+    return len(x & y) / union if union else 0.0
+
+
 def similarity(a: str, b: str) -> float:
     """두 제목의 bigram Jaccard 유사도(0~1)."""
-    x, y = _bigrams(title_key(a)), _bigrams(title_key(b))
-    return len(x & y) / len(x | y) if x | y else 0.0
+    return _jaccard(_bigrams(title_key(a)), _bigrams(title_key(b)))
 
 
-def _when(rec: dict) -> datetime:
-    return datetime.fromisoformat(rec.get("published") or rec["fetched_at"])
+def _when(rec: dict) -> float:
+    return datetime.fromisoformat(rec.get("published") or rec["fetched_at"]).timestamp()
 
 
-def _within(a: dict, b: dict) -> bool:
-    return abs((_when(a) - _when(b)).total_seconds()) <= WINDOW_HOURS * 3600
+class _UnionFind:
+    def __init__(self, n: int):
+        self.parent = list(range(n))
+
+    def find(self, i: int) -> int:
+        while self.parent[i] != i:
+            self.parent[i] = self.parent[self.parent[i]]
+            i = self.parent[i]
+        return i
+
+    def union(self, i: int, j: int) -> None:
+        ri, rj = self.find(i), self.find(j)
+        self.parent[max(ri, rj)] = min(ri, rj)
 
 
-def _find(parent: list[int], i: int) -> int:
-    while parent[i] != i:
-        parent[i] = parent[parent[i]]
-        i = parent[i]
-    return i
+def _join_existing(records: list[dict], uf: _UnionFind) -> None:
+    """같은 cluster_id를 가진 기존 기사끼리 묶어 둔다(재비교 없이)."""
+    first: dict[str, int] = {}
+    for i, rec in enumerate(records):
+        cid = rec.get("cluster_id")
+        if cid:
+            uf.union(first.setdefault(cid, i), i)
 
 
 def assign_clusters(records: list[dict]) -> list[dict]:
@@ -53,19 +73,20 @@ def assign_clusters(records: list[dict]) -> list[dict]:
     기존 cluster_id는 유지하고, 같은 묶음의 새 기사는 가장 앞 기사의 id를 물려받는다.
     """
     n = len(records)
-    parent = list(range(n))
-    keys = [title_key(r["title"]) for r in records]
-    grams = [_bigrams(k) for k in keys]
-    for i in range(n):
-        for j in range(i + 1, n):
-            union = grams[i] | grams[j]
-            if not union or len(grams[i] & grams[j]) / len(union) < SIMILARITY_MIN:
+    uf = _UnionFind(n)
+    _join_existing(records, uf)
+    grams = [_bigrams(title_key(r["title"])) for r in records]
+    times = [_when(r) for r in records]
+    window_s = WINDOW_HOURS * 3600
+    new_idx = [i for i, r in enumerate(records) if not r.get("cluster_id")]
+    for i in new_idx:
+        for j in range(n):
+            # 기존끼리는 비교 안 함. 새 기사끼리는 뒤쪽 기사의 차례에 한 번만 비교한다.
+            if j == i or (j > i and not records[j].get("cluster_id")):
                 continue
-            if _within(records[i], records[j]):
-                ri, rj = _find(parent, i), _find(parent, j)
-                parent[max(ri, rj)] = min(ri, rj)
+            if abs(times[i] - times[j]) <= window_s and _jaccard(grams[i], grams[j]) >= SIMILARITY_MIN:
+                uf.union(i, j)
     label: dict[int, str] = {}
     for i, rec in enumerate(records):          # 앞에서부터: 기존 id가 있으면 묶음 대표 id로
-        root = _find(parent, i)
-        label.setdefault(root, rec.get("cluster_id") or f"c_{rec['id']}")
-    return [{**rec, "cluster_id": label[_find(parent, i)]} for i, rec in enumerate(records)]
+        label.setdefault(uf.find(i), rec.get("cluster_id") or f"c_{rec['id']}")
+    return [{**rec, "cluster_id": label[uf.find(i)]} for i, rec in enumerate(records)]

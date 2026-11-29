@@ -69,3 +69,29 @@ def test_assign_clusters_uses_fetched_at_when_published_missing():
          "fetched_at": "2026-11-29T01:00:00+00:00"}
     out = assign_clusters([a, b])
     assert out[0]["cluster_id"] == out[1]["cluster_id"]
+
+
+def test_existing_clusters_are_not_recompared_with_each_other():
+    # 이미 다른 묶음으로 확정된 기존 기사끼리는 다시 비교하지 않는다(증분). 묶음이 매 실행 흔들리지 않게.
+    recs = [art("a", "국민연금 적립금… 석달새 202조 줄어", cluster_id="c1"),
+            art("b", "국민연금, 석달 새 적립금 202조 줄어", cluster_id="c2")]
+    out = assign_clusters(recs)
+    assert [r["cluster_id"] for r in out] == ["c1", "c2"]
+
+
+def test_new_article_bridging_two_existing_clusters_merges_them():
+    recs = [art("a", "GS, 동해에 15조 투입해 1.2GW AI데이터센터 착공", cluster_id="c1"),
+            art("c", "해뜨는 ‘동해’가 AI 거점으로... GS, 아시아 최대 데이터센터 첫 삽", cluster_id="c2"),
+            art("b", "1.2GW급 GS 동해 AI 데이터센터 착공…아시아 최대 규모 첫 삽")]
+    out = assign_clusters(recs)
+    assert {r["cluster_id"] for r in out} == {"c1"}
+
+
+def test_incremental_clustering_is_fast_with_many_existing_records():
+    import time
+    old = [art(f"o{i}", f"기존 기사 제목 {i} 번 고유어{i * 7919}", cluster_id=f"c{i}") for i in range(6000)]
+    new = [art(f"n{i}", f"새 기사 {i} 다른말{i * 104729}") for i in range(50)]
+    t0 = time.perf_counter()
+    out = assign_clusters(old + new)
+    assert time.perf_counter() - t0 < 3.0          # 전체 O(n^2)이면 6,000건에 15초 이상
+    assert len(out) == 6050

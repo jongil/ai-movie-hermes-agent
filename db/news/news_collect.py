@@ -39,6 +39,8 @@ ROBOTS_TOKEN = "siasa-news-digest"          # robots.txt 매칭용 단순 토큰
 USER_AGENT = f"Mozilla/5.0 (compatible; {ROBOTS_TOKEN}/1.0)"
 FETCH_TIMEOUT_S = 8
 MAX_FEED_BYTES = 5_000_000
+READ_CHUNK = 65_536
+READ_DEADLINE_S = 20     # 응답 하나를 다 읽는 데 쓰는 최대 시간(소켓 timeout은 연산 단위라 따로 둔다)
 HOST_INTERVAL_S = 1.0
 DEADLINE_S = 90
 RETENTION_DAYS = 14
@@ -49,15 +51,41 @@ REQUIRED_FIELDS = ("id", "name", "url", "field", "leaning")
 HttpGet = Callable[[str, float], tuple[int, bytes]]
 
 
+class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """http/https 외(ftp 등)로 가는 리다이렉트는 거부한다(기본 urllib은 ftp를 따라간다)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"http(s)가 아닌 리다이렉트 거부: {newurl[:80]}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_HttpOnlyRedirect)
+
+
+def _read_body(resp, deadline: float) -> bytes:
+    """read1로 조금씩 읽으며 크기 상한과 전체 마감을 지킨다(느리게 흘리는 서버 방어)."""
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"응답 읽기 {READ_DEADLINE_S}초 초과")
+        chunk = resp.read1(READ_CHUNK)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > MAX_FEED_BYTES:
+            raise ValueError(f"응답이 {MAX_FEED_BYTES}바이트 초과")
+        chunks.append(chunk)
+
+
 def http_get(url: str, timeout: float) -> tuple[int, bytes]:
-    """기본 HTTP GET(stdlib). HTTP 오류 상태는 (status, b"")로. 크기 상한 초과는 ValueError."""
+    """기본 HTTP GET(stdlib). HTTP 오류 상태는 (status, b"")로, 접속·리다이렉트 거부·시간 초과는 OSError로."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    deadline = time.monotonic() + READ_DEADLINE_S
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read(MAX_FEED_BYTES + 1)
-            if len(body) > MAX_FEED_BYTES:
-                raise ValueError(f"응답이 {MAX_FEED_BYTES}바이트 초과")
-            return resp.status, body
+        with _OPENER.open(req, timeout=timeout) as resp:
+            return resp.status, _read_body(resp, deadline)
     except urllib.error.HTTPError as exc:
         return exc.code, b""
 

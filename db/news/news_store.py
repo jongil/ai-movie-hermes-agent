@@ -24,19 +24,43 @@ def _nfc(value):
     return value
 
 
+def _is_iso(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _validated(rec) -> dict | None:
+    """저장 레코드 형태 검사: dict + url·title 문자열 + fetched_at ISO. published가 깨졌으면 None으로."""
+    if not (isinstance(rec, dict) and isinstance(rec.get("url"), str) and isinstance(rec.get("title"), str)
+            and _is_iso(rec.get("fetched_at"))):
+        return None
+    if rec.get("published") is not None and not _is_iso(rec["published"]):
+        return {**rec, "published": None}
+    return rec
+
+
 def load(path: str | Path) -> list[dict]:
-    """jsonl 읽기. 깨진 줄은 경고만 남기고 건너뛴다(한 줄 손상으로 이후 수집이 영구 실패하지 않게)."""
+    """jsonl 읽기. 깨진 줄(문법·형태·UTF-8)은 경고만 남기고 건너뛴다(한 줄 손상으로 이후 수집이 영구 실패하지 않게)."""
     p = Path(path)
     if not p.exists():
         return []
     records = []
-    for no, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+    for no, line in enumerate(p.read_bytes().decode("utf-8", "replace").splitlines(), 1):
         if not line.strip():
             continue
         try:
-            records.append(_nfc(json.loads(line)))
+            rec = _validated(json.loads(line))
         except json.JSONDecodeError:
+            rec = None
+        if rec is None:
             log.warning("%s:%d 깨진 줄 건너뜀", p.name, no)
+            continue
+        records.append(_nfc(rec))
     return records
 
 
