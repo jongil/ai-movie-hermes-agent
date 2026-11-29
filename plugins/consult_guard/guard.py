@@ -8,14 +8,16 @@
   성공한 경우. gemma4가 깨뜨려 낸 도구 이름(`term`, `1834507025.terminal`)은 Hermes가 고치지 못해
   실행되지 않으므로 협의로 치지 않는다.
 - 이전 턴 협의도 인정: 세션 history에 남은 협의 호출까지 합친다("앞서 writer가 제안한 대로").
-- 주장 판정: 가장 큰 피해는 정직한 답변에 고지가 잘못 붙는 것이라 좁게 잡는다.
+- 주장 판정: 가장 큰 피해는 정직한 답변에 고지가 잘못 붙는 것이라 **강한 신호만** 쓴다
+  (사용자 결정 2026-11-29). "결과·의견·제안" 같은 약한 표현으로 판정하던 경로는 큐·상태 보고
+  ("writer 처리 결과 done")에 계속 오탐을 내서 뺐다(리뷰 2차·4차).
   ① 라벨 인용("**Writer:**", "작가(writer) 의견:", "[seo-director 제안]")
-  ② 이름 바로 뒤(16자 이내)의 보고 표현("와 협의한 결과", "의 의견", "가 알려준", "'s input").
-     과거 사실 보고(strong)는 예정 어미가 있어도 주장, 그 밖(weak)은 예정·조건·대기 문장이면 제외
-  ③ 영어 "according to <이름>"
-  단 ②·③은 부정("협의 없이", "아직 없습니다"), 가능·제안("~할 수 있습니다", "원하시면"), 질문,
-  사용자 말 인용, 오류 설명 문장이면 제외하고, 예정 문장("협의하겠습니다")은 과거 보고 표현이
-  없을 때 제외한다.
+  ② 이름 바로 뒤(16자 이내)의 명확한 과거 보고("와 협의한 결과", "에게 물어보니", "가 알려준",
+     "'s input", "가 제안했습니다")
+  ③ "와 협의하여/협의해서 … 했습니다"(과거 어미, 예정 어미 없음)
+  ④ 영어 "according to <이름>"
+  단 ②~④는 부정("협의 없이"), 가능·제안("~할 수 있습니다", "원하시면"), 질문, 사용자 말 인용,
+  오류 설명 문장이면 제외한다. 대신 "writer의 의견을 바탕으로 정리했습니다" 같은 약한 날조는 놓친다.
 """
 from __future__ import annotations
 
@@ -44,12 +46,14 @@ _HEADER = re.compile(r"^\s*(?:\([^)]{0,30}\))?\s*(?:'s\s+)?(?:의견|제안|피�
 # 이름 바로 뒤 보고 표현. strong = 과거 사실 보고(예정 어미가 있어도 주장)
 _STRONG = re.compile(r"(협의한|협의\s*결과|협의를\s*통해|논의한|상의했|상의한|따르면|물어봤|물어본|물어보니|"
                      r"알려준|알려줬|말했|말하길|라고\s*(?:했|합니다|하네요)|다고\s*했|래요|답변이\s*왔|"
-                     r"골라\s*줬|분석\s*결과|'s\s+input|says|said|told|responded|replied)", re.I)
-# 약한 보고 표현: 예정·조건·대기 문장이면 주장으로 보지 않는다
-_WEAK = re.compile(r"(협의하여|협의해|의견|제안|조언|피드백|의\s*생각|의\s*판단|추천|결과|suggest|"
-                   r"recommend|thinks|believes|input)", re.I)
+                     r"골라\s*줬|제안했|추천했|분석\s*결과|'s\s+input|says|said|told|responded|replied)", re.I)
+# "와 협의하여 … 했습니다": 협의했다고 명시한 과거 보고. 예정 어미가 있으면 제외
+_CONSULTED_VERB = re.compile(r"(협의하여|협의해서|협의해)")
+_PAST_END = re.compile(r"(했습니다|했어요|했고|했으며|였습니다|었습니다|았습니다)")
+# 대괄호 머리말 "[seo-director 제안]", "[트렌드 리서처 의견]" — 마크업 제거 전에 본다
+_BRACKET = re.compile(r"\[([^\]\n]{1,40})\]")
 _ACCORDING = re.compile(r"according\s+to\s*$", re.I)
-_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|안\s*했|하지\s*않|아직|생략|"
+_NEGATION = re.compile(r"(없이|없었|없습니다|없어요|없음|않았|않고|않은|(?<![가-힣])안\s*했|하지\s*않|아직|생략|"
                        r"\bnot\b|\bno\b|without)", re.I)
 _OFFER = re.compile(r"(수\s*있|원하시|원하면|원한다면|필요하면|필요하시면|필요할\s*때|담당|역할|하려면|구하려면|"
                     r"\bcan\b|\bcould\b|\bwould\b|if\s+you)", re.I)
@@ -125,7 +129,8 @@ def _is_claim(sentence: str, match: re.Match) -> bool:
     window = after[:_WINDOW]
     if _STRONG.search(window) or _ACCORDING.search(sentence[:match.start()]):
         return True
-    return bool(_WEAK.search(window)) and not _FUTURE.search(sentence)
+    return bool(_CONSULTED_VERB.search(window) and _PAST_END.search(sentence)
+                and not _FUTURE.search(sentence))
 
 
 def claimed_profiles(text: Any) -> set[str]:
@@ -133,6 +138,10 @@ def claimed_profiles(text: Any) -> set[str]:
     if not isinstance(text, str):
         return set()
     claims: set[str] = set()
+    for inner in _BRACKET.findall(text[:_MAX_TEXT]):
+        for profile, m in _mentions(inner):
+            if _HEADER.match(inner[m.end():]):
+                claims.add(profile)
     for raw in _SENTENCE.split(text[:_MAX_TEXT]):
         sentence = _MARKUP.sub("", raw)
         for profile, m in _mentions(sentence):

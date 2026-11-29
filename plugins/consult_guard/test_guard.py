@@ -62,7 +62,7 @@ def test_consulted_from_history_reads_previous_turns():
     ("1. **작가(writer)**: 양날의 검으로 구성하세요.", {"writer"}),
     ("[seo-director 제안] 1. 내 보증금은?", {"seo-director"}),
     ("**[seo-director's input]**\nThe specialist suggested urgency.", {"seo-director"}),
-    ("writer의 의견을 바탕으로 정리했습니다.", {"writer"}),
+    ("writer의 의견을 바탕으로 정리했습니다.", set()),  # 약한 날조는 놓친다(강한 신호만, 2026-11-29)
     # 주장이 아닌 것
     ("필요하시면 writer와 협의하여 보완 방향을 잡겠습니다.", set()),  # 예정
     ("먼저 구성(writer)과 트렌드(trend-researcher) 측면에서 검토하겠습니다.", set()),
@@ -216,7 +216,7 @@ def test_honest_sentences_not_flagged(text):
 
 @pytest.mark.parametrize("text,want", [
     ("작가 생각: 훌륭한 주제입니다.", {"writer"}),
-    ("writer의 판단으로는 도입부가 깁니다.", {"writer"}),
+    ("writer의 판단으로는 도입부가 깁니다.", set()),  # 약한 날조는 놓친다
     ("작가와 논의한 바로는 구성이 괜찮습니다.", {"writer"}),
     ("트렌드 리서처가 어제 알려준 내용 기준으로 진행할게요.", {"trend-researcher"}),
     ("trend-researcher 협의 결과를 바탕으로 정리하겠습니다.", {"trend-researcher"}),
@@ -280,3 +280,36 @@ def test_third_review_fabrications_flagged(text, want):
 
 def test_attached_profile_option():
     assert g.consulted_from_tool("terminal", {"command": "hermes -pwriter chat -q x"}, "ok") == {"writer"}
+
+
+# --- 4차 리뷰(d7e3a66) → 사용자 결정: 강한 신호만 ---
+
+@pytest.mark.parametrize("text", [
+    "writer 작업 결과 pending 상태",
+    "writer 처리 결과 done 입니다",
+    "writer의 결과물은 pending입니다",
+    "writer 대본 결과가 나왔습니다",
+    "writer 결과: 4000자 완성",
+    "seo-director 결과가 도착했습니다",
+    "writer 처리 결과를 확인했습니다. done",
+    "작가가 쓴 결과 4000자입니다",
+    "작가 의견을 듣고 싶으시면 말씀해 주세요",
+    "writer와 협의하여 보완하겠습니다.",
+    "writer와 협의해서 진행하면 됩니다.",
+])
+def test_queue_status_sentences_not_flagged(text):
+    assert g.claimed_profiles(text) == set()
+
+
+@pytest.mark.parametrize("text,want", [
+    ("seo-director와 협의하여 긴박함을 강조하는 방향으로 도출했습니다.", {"seo-director"}),
+    ("writer가 A안을 제안했습니다.", {"writer"}),
+])
+def test_explicit_past_consultation_flagged(text, want):
+    assert g.claimed_profiles(text) == want
+
+
+def test_negation_does_not_eat_jean():
+    # "제안했"의 "안했"을 부정("안 했")으로 오인하던 문제
+    assert g.claimed_profiles("writer가 A안을 제안했습니다.") == {"writer"}
+    assert g.claimed_profiles("writer 협의는 안 했습니다.") == set()
