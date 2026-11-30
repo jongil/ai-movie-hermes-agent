@@ -23,10 +23,10 @@ def one(*issues, field="경제"):
 
 def test_format_message_header_items_links_and_footer():
     msg = nd.format_message(one(issue("c1", "국민연금 202조 감소"), issue("c2", "동국제강 사장 승진")), NOW)
-    assert msg.splitlines()[0] == "*시사 뉴스 다이제스트* · 11월 29일(일) 오전 8:07"
-    assert "*1. 국민연금 202조 감소*  · 보도 2곳" in msg
+    assert msg.splitlines()[0] == "**시사 뉴스 다이제스트** · 11월 29일(일) 오전 8:07"
+    assert "**1. 국민연금 202조 감소**  · 보도 2곳" in msg
     assert "<https://www.khan.co.kr/c1|경향신문> · <https://www.yna.co.kr/c1|연합뉴스>" in msg
-    assert "*2. 동국제강 사장 승진*" in msg
+    assert "**2. 동국제강 사장 승진**" in msg
     assert "요약" not in msg.replace("요약해", "")      # LLM 요약 없음
     assert "대본 써줘" in msg.splitlines()[-1]
 
@@ -142,7 +142,7 @@ def test_run_digest_no_issues_sends_nothing(tmp_path):
 def test_run_digest_dry_run_returns_message_without_sending(tmp_path):
     deps = Deps(tmp_path, [issue("c1", "국민연금 202조 감소")])
     res = run(deps, dry_run=True)
-    assert res["sent"] is False and res["message"].startswith("*시사 뉴스 다이제스트*")
+    assert res["sent"] is False and res["message"].startswith("**시사 뉴스 다이제스트**")
     assert deps.sent == [] and not deps.paths.digests.exists()
 
 
@@ -244,8 +244,8 @@ def test_link_encodes_whitespace_and_angle_brackets_in_url():
 
 def test_message_has_every_field_section_in_order_and_empty_note():
     msg = nd.format_message({"노후": [issue("c2", "기초연금 인상")], "경제": [issue("c1", "코스피 급등")]}, NOW)
-    heads = [ln for ln in msg.splitlines() if ln.startswith("*【")]
-    assert heads == ["*【경제】*", "*【부동산】*", "*【정책】*", "*【노후】*", "*【AI·일자리】*"]
+    heads = [ln for ln in msg.splitlines() if ln.startswith("**【")]
+    assert heads == ["**【경제】**", "**【부동산】**", "**【정책】**", "**【노후】**", "**【AI·일자리】**"]
     assert msg.count("새 사건 없음") == 3
     assert msg.index("코스피 급등") < msg.index("기초연금 인상")
 
@@ -357,7 +357,7 @@ def test_default_paths_include_usage_and_archive():
 
 def test_items_in_a_field_are_separated_by_blank_line():
     lines = nd.format_message(one(issue("c1", "첫째"), issue("c2", "둘째")), NOW).splitlines()
-    second = next(k for k, ln in enumerate(lines) if ln.startswith("*2. "))
+    second = next(k for k, ln in enumerate(lines) if ln.startswith("**2. "))
     assert lines[second - 1] == "" and lines[second - 2].startswith("출처:")
 
 
@@ -366,8 +366,8 @@ def test_items_in_a_field_are_separated_by_blank_line():
 def test_title_cannot_carry_links_mentions_or_break_bold():
     title = "속보 [로그인](https://evil.example/x) www.evil.example/y naver.com @channel *굵게* _기울_ ~취소~ `코드`"
     msg = nd.format_message(one(issue("c1", title)), NOW)
-    line = next(ln for ln in msg.splitlines() if ln.startswith("*1. "))
-    inner = line[len("*1. "):line.rindex("*  · 보도")]
+    line = next(ln for ln in msg.splitlines() if ln.startswith("**1. "))
+    inner = line[len("**1. "):line.rindex("**  · 보도")]
     assert not any(ch in inner for ch in "[]()*_~`@")
     assert "://" not in inner and "www." not in inner and "evil.example" not in inner and "naver.com" not in inner
     assert "속보" in inner and "로그인" in inner
@@ -375,12 +375,12 @@ def test_title_cannot_carry_links_mentions_or_break_bold():
 
 def test_title_strips_invisible_and_bidi_chars():
     msg = nd.format_message(one(issue("c1", "코스​피‮ 급등")), NOW)
-    assert "*1. 코스피 급등*" in msg
+    assert "**1. 코스피 급등**" in msg
 
 
 def test_title_keeps_korean_brackets_readable():
     msg = nd.format_message(one(issue("c1", "[속보] 코스피 3.5% 급등(종합)")), NOW)
-    assert "*1. ［속보］ 코스피 3.5% 급등（종합）*" in msg
+    assert "**1. ［속보］ 코스피 3.5% 급등（종합）**" in msg
 
 
 def test_failure_notice_is_slack_escaped(tmp_path):

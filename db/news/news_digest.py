@@ -140,7 +140,7 @@ def _popularity_text(pop) -> str:
 
 
 def _format_item(no: int, issue: dict) -> list[str]:
-    lines = [f"*{no}. {slack_escape(_title(issue))}*  · 보도 {len(issue['outlets'])}곳"]
+    lines = [f"**{no}. {slack_escape(_title(issue))}**  · 보도 {len(issue['outlets'])}곳"]
     pop = _popularity_text(issue.get("popularity"))
     if pop:
         lines.append(f"인기: {pop}")
@@ -163,10 +163,15 @@ def _rules_line() -> str:
 
 
 def format_message(picked: dict[str, list[dict]], now: str) -> str:
-    """picked: {분야: [이슈]} → 슬랙 mrkdwn 본문. 분야는 news_select.FIELD_KEYWORDS 순서로 모두 표시한다."""
-    out = [f"*시사 뉴스 다이제스트* · {_kst_label(now)}", _rules_line()]
+    """picked: {분야: [이슈]} → hermes send 입력(마크다운). 분야는 news_select.FIELD_KEYWORDS 순서로 모두 표시한다.
+
+    hermes 슬랙 어댑터(gateway/platforms/slack.py format_message)가 마크다운을 mrkdwn으로 바꾼다:
+    `**굵게**`→`*굵게*`, 한 겹 `*x*`→기울임, `[글자](url)`→링크. 그래서 굵게는 `**`로 쓰고,
+    제목 안의 마크다운 기호는 _title에서 전각으로 바꾼다.
+    """
+    out = [f"**시사 뉴스 다이제스트** · {_kst_label(now)}", _rules_line()]
     for field in news_select.FIELD_KEYWORDS:
-        out += ["", f"*【{field}】*"]
+        out += ["", f"**【{field}】**"]
         issues = picked.get(field) or []
         if not issues:
             out.append("_새 사건 없음_")
