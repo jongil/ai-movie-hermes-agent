@@ -57,6 +57,7 @@ FOOTER = '대본으로 만들려면 제작 채널에서 `"주제" 대본 써줘`
 CANDIDATES_PER_FIELD = 10     # 분야별 인기 재정렬 후보 수
 SHOW_PER_FIELD = 5            # 분야별 게시 수
 TITLE_MAX_CHARS = 200
+COUNT_CAP = 10 ** 12          # 조회·댓글 표시 상한(거대한 정수의 문자열 변환 오류 방지)
 SLACK_MAX_CHARS = 38_000      # hermes 슬랙 어댑터 상한 39,000(넘으면 잘림) → 넘기 전에 실패로 처리
 
 
@@ -102,14 +103,14 @@ def _link(source: dict) -> str:
 # 스킴(://)과 도메인 모양의 점은 전각으로 바꿔 자동 링크를 막는다(출처 링크는 허용 목록을 거친 것만 나가야 한다).
 _TITLE_FULLWIDTH = str.maketrans({"[": "［", "]": "］", "(": "（", ")": "）", "*": "＊", "_": "＿",
                                   "`": "｀", "~": "～", "@": "＠"})
-_SCHEME = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}):(?=//)")
+_SCHEME = re.compile(r":(?=//)")   # 스킴 앞 경계를 따지지 않는다(한글·숫자 뒤에 붙은 http://도 잡게)
 _DOMAIN_DOT = re.compile(r"(?i)(?<=[^\s.])\.(?=[a-z]{2,})")   # 한글·전각 뒤 도메인도
 
 
 def _plain(text: str) -> str:
     """외부 텍스트 한 줄을 슬랙에서 링크·멘션·서식이 되지 않는 평문으로(제목·실패 알림 공통)."""
     text = re.sub(r"\s+", " ", news_archive._CONTROL.sub("", str(text))).strip()
-    return _DOMAIN_DOT.sub("．", _SCHEME.sub(r"\1：", text)).translate(_TITLE_FULLWIDTH)
+    return _DOMAIN_DOT.sub("．", _SCHEME.sub("：", text)).translate(_TITLE_FULLWIDTH)
 
 
 def _title(issue: dict) -> str:
@@ -301,7 +302,8 @@ def _clean_signals(got) -> dict:
         data["ranking"] = {k: v for k, v in ranking.items()
                            if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 1000}
     if isinstance(youtube, dict):
-        data["youtube"] = {k: {**v, "views": _int(v.get("views")) or 0, "comments": _int(v.get("comments")) or 0,
+        data["youtube"] = {k: {**v, "views": min(_int(v.get("views")) or 0, COUNT_CAP),
+                               "comments": min(_int(v.get("comments")) or 0, COUNT_CAP),
                                "videos": v.get("videos") if isinstance(v.get("videos"), list) else []}
                            for k, v in youtube.items() if isinstance(v, dict)}
     return data
@@ -330,7 +332,10 @@ def _archive(paths: Paths, ranked: dict, digest_id: str, now: str, archive: Call
     if archive is None:
         return None
     try:
-        return archive(paths, ranked, digest_id, now)
+        result = archive(paths, ranked, digest_id, now)
+        if isinstance(result, dict) and "error" in result:   # 외부 텍스트가 결과 JSON에 링크 형태로 남지 않게
+            result = {**result, "error": _plain(str(result["error"]))[:200]}
+        return result
     except Exception as exc:  # noqa: BLE001
         log.warning("본문 보관 실패: %s", type(exc).__name__)
         return {"error": type(exc).__name__, "added": 0}   # 외부 텍스트(URL 등)는 결과 JSON에 남기지 않는다
@@ -369,7 +374,7 @@ def run_digest(paths: Paths, now: str, collect: Callable, select: Callable, send
         try:
             return _pipeline(paths, now, collect, select, send, dry_run, signals, archive)
         except Exception as exc:  # noqa: BLE001 — cron 진입점: 어떤 실패든 알리고 끝낸다
-            error = f"{type(exc).__name__}: {str(exc)[:150]}"
+            error = _plain(f"{type(exc).__name__}: {str(exc)[:150]}")   # 알림·로그·결과 JSON 모두 평문
             log.error("다이제스트 실패: %s", error)
             if not dry_run:
                 try:

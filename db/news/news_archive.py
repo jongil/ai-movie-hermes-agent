@@ -51,7 +51,7 @@ MAX_DEPTH = 200               # 파싱 상한(이상한 HTML로 CPU를 묶지 �
 MAX_TAGS = 100_000
 PARSE_BUDGET_S = 5.0
 ISOLATED_TIMEOUT_S = 8.0      # 별도 프로세스 벽시계 상한
-ARCHIVE_BUDGET_S = 600        # 보관 1회 총 네트워크 예산(cron 제한 3600초 안에서 끝나게). 넘기면 RSS 요약문
+ARCHIVE_BUDGET_S = 600        # 보관 1회 총 네트워크 예산(cron 제한 3600초 안에서 끝나게). 넘기면 RSS 요약문. 0 이하는 예산 없음
 ISOLATED_CPU_S = 6            # 별도 프로세스 CPU 상한(초)
 ISOLATED_MEM_BYTES = 512 * 1024 * 1024  # 별도 프로세스 주소 공간 상한(512MB)
 ISOLATED_ENV = {"PATH": os.defpath, "LC_ALL": "C.UTF-8"}  # 자식에게 넘기는 환경(비밀 변수 없음)
@@ -517,20 +517,26 @@ def _archive_locked(picked: dict, digest_id: str, now: str, get: HttpGet, jsonl:
         md_ok = md.exists() or _write_markdown(md, day, rows)
         return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": True, **({} if md_ok else {"md_error": True})}
     robots = RobotsCache(get)
-    start = clock()
-    expired = (lambda: clock() - start > budget_s) if budget_s > 0 else None
+    start, hit = clock(), []
+
+    def expired() -> bool:              # 예산을 넘긴 시점에 실제로 건너뛴 출처가 있었는지 기록한다
+        if clock() - start > budget_s:
+            hit.append(True)
+            return True
+        return False
     new = []
     for field, issues in picked.items():
         for k, it in enumerate(issues or []):
             try:
-                new.append(_record(field, k + 1, it, fetch_body(it, get, robots, expired), digest_id, now))
+                new.append(_record(field, k + 1, it, fetch_body(it, get, robots, expired if budget_s > 0 else None),
+                                   digest_id, now))
             except Exception as exc:  # noqa: BLE001 — 깨진 이슈 하나만 건너뛴다
                 log.warning("보관 건너뜀(%s %d번): %r", field, k + 1, str(exc)[:200])
     if not new:
         return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": False}
     _atomic_write(jsonl, b"\n".join(raw + [_dumps(r) for r in new]) + b"\n")
     md_ok = _write_markdown(md, day, rows + new)
-    over = expired is not None and expired()
+    over = bool(hit)
     if over:
         log.warning("본문 보관 시간 예산 %.0f초 초과: 남은 기사는 RSS 요약문으로 기록", budget_s)
     return {"jsonl": str(jsonl), "md": str(md), "added": len(new), "skipped": False,

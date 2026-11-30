@@ -460,3 +460,29 @@ def test_digest_record_title_scrubbed_and_sources_allowlisted(tmp_path):
     item = _rows(deps)[0]["items"][0]
     assert item["title"] == "코스피 급등"
     assert all("evil" not in s["url"] for s in item["sources"]) and len(item["sources"]) == 2
+
+
+# ---- 후속 보안 리뷰(HIGH) ----
+
+@pytest.mark.parametrize("text", ["삼성http://1.2.3.4/x", "9http://a/b", "_http://a", "기사http://intranet/x",
+                                  "aaaaaaaaaaaaaaaaaaaaaa://x/y", "HTTPS://EVIL/x"])
+def test_scheme_separator_neutralized_even_after_word_chars(text):
+    assert "://" not in nd._plain(text)
+
+
+def test_error_in_result_json_is_plain(tmp_path):
+    deps = Deps(tmp_path, [], collect_error=ValueError("[클릭](http://evil.com/x)"))
+    res = run(deps)
+    assert "](" not in res["error"] and "://" not in res["error"]
+
+
+def test_archive_error_string_from_archive_is_plain(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
+    deps.archive = lambda *a: {"error": "[x](http://evil.com/y)", "added": 0}
+    res = run(deps)
+    assert "://" not in res["archive"]["error"] and "](" not in res["archive"]["error"]
+
+
+def test_huge_view_counts_are_capped():
+    data = nd._clean_signals({"youtube": {"c": {"views": 10 ** 5000, "comments": 10 ** 5000}}})
+    assert data["youtube"]["c"]["views"] <= 10 ** 12 and data["youtube"]["c"]["comments"] <= 10 ** 12
