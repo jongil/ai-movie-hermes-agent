@@ -76,3 +76,5 @@ unsloth_compiled_cache/
 db/news/articles.jsonl
 db/news/.articles.jsonl.*.tmp
 db/news/digests.jsonl
+db/news/youtube_usage.json
+db/news/.youtube_usage.json.*.tmp
