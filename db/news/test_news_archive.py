@@ -448,3 +448,14 @@ def test_md_inline_turns_cr_into_space():
 
 def test_link_ending_in_backslash_is_not_linked():
     assert "링크 생략" in na._md_link("x", "https://www.yna.co.kr/a\\")
+
+
+def test_host_must_be_plain_ascii_labels():
+    for url in ("http://evil.com\\.yna.co.kr/x", "https://www.yna.co.kr%2e/x", "https://ww w.yna.co.kr/x",
+                "https://www.yna.co.kr./x", "https://xn--evil_.yna.co.kr/x"):
+        assert not na.is_allowed_article_url(url), url
+    assert na.is_allowed_article_url("https://news.sbs.co.kr/news/endPage.do?news_id=N1")
+
+
+def test_non_ascii_url_is_refused_even_if_lowercase_maps_to_ascii():
+    assert not na.is_allowed_article_url("https://www.Korea.chosun.com/x")   # KELVIN SIGN K
