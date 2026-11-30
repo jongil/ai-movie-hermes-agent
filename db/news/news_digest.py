@@ -162,7 +162,7 @@ def format_message(picked: dict[str, list[dict]], now: str) -> str:
         if not issues:
             out.append("_새 사건 없음_")
         for no, issue in enumerate(issues, 1):
-            out += _format_item(no, issue)
+            out += ([""] if no > 1 else []) + _format_item(no, issue)
     out += ["", FOOTER]
     return neutralize_directives("\n".join(out))
 

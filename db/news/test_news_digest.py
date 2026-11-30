@@ -353,3 +353,9 @@ def test_oversized_message_fails_instead_of_truncating(tmp_path, monkeypatch):
 def test_default_paths_include_usage_and_archive():
     p = nd.default_paths()
     assert p.usage.name == "youtube_usage.json" and p.archive.name == "archive"
+
+
+def test_items_in_a_field_are_separated_by_blank_line():
+    lines = nd.format_message(one(issue("c1", "첫째"), issue("c2", "둘째")), NOW).splitlines()
+    second = next(k for k, ln in enumerate(lines) if ln.startswith("*2. "))
+    assert lines[second - 1] == "" and lines[second - 2].startswith("출처:")
