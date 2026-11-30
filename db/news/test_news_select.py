@@ -104,3 +104,102 @@ def test_select_accepts_raw_list_with_bad_records():
                                               "published": None}]
     picked = ns.select(raw, NOW, covered_titles=[], sent_cluster_ids=set(), top_n=5)
     assert [i["cluster_id"] for i in picked] == ["c_p", "c_s"]
+
+
+# ── 분야별 선별 (계획 20261130-1117 Phase 1) ──────────────────────────────
+
+def issue_of(*titles, outlets=("연합뉴스", "경향신문"), cluster="c_t", published="2026-11-28T22:00:00+00:00"):
+    """제목 목록을 언론사들에 나눠 담은 이슈 하나."""
+    arts = [art(f"{cluster}_{k}", t, outlets[k % len(outlets)], cluster, published=published)
+            for k, t in enumerate(titles)]
+    return ns.build_issues(arts, NOW, hours=72)[0]
+
+
+def test_primary_field_picks_field_with_most_hits():
+    assert ns.primary_field(issue_of("국민연금 개편안…금리 영향은")) == "노후"   # 노후 2(연금·국민연금) > 경제 1
+
+
+def test_primary_field_breaks_ties_by_fixed_field_order():
+    assert ns.primary_field(issue_of("금리 인상에 집값 흔들")) == "경제"          # 경제 1 = 부동산 1 → 앞 순서
+
+
+def test_primary_field_is_none_without_keywords():
+    assert ns.primary_field(issue_of("동국제강 장선익 사장 승진")) is None
+
+
+def test_aging_infrastructure_is_not_retirement():
+    """'노후(老朽)' 시설·건물 기사는 노후(老後) 분야로 세지 않는다(실측 오매칭)."""
+    assert ns.primary_field(issue_of("진주시, 상평산단 재생사업 준공…노후 산단 체질 개선")) is None
+    assert ns.primary_field(issue_of("오사카 글리코 간판 노후로 교체")) is None
+    assert ns.primary_field(issue_of("노후화된 교량 긴급 점검")) is None
+    assert ns.primary_field(issue_of("노후 아파트 재건축 속도")) == "부동산"
+
+
+def test_retirement_keywords_cover_pension_and_elderly_topics():
+    for title in ("퇴직연금 IRP 수익률 비교", "정년 연장 논의 본격화", "치매 노인 돌봄 공백", "상속세 개편 앞두고"):
+        assert ns.primary_field(issue_of(title)) == "노후", title
+
+
+def test_aging_infrastructure_does_not_raise_score():
+    plain = issue_of("상평산단 재생사업 준공…산단 체질 개선", cluster="c_a")
+    aging = issue_of("상평산단 재생사업 준공…노후 산단 체질 개선", cluster="c_b")
+    assert ns.score(aging, NOW) == ns.score(plain, NOW)
+
+
+def _two_outlet(cluster, title, published="2026-11-28T22:00:00+00:00"):
+    return [art(f"{cluster}1", title, "연합뉴스", cluster, published=published),
+            art(f"{cluster}2", title, "경향신문", cluster, published=published)]
+
+
+def test_select_by_field_returns_every_field_in_order_and_caps_each():
+    arts = [a for k in range(7) for a in _two_outlet(f"c_e{k}", f"코스피 {k}차 급등 기업{k}")]
+    picked = ns.select_by_field(arts, NOW, covered_titles=[], sent_cluster_ids=set(), per_field=5)
+    assert list(picked) == list(ns.FIELD_KEYWORDS)
+    assert len(picked["경제"]) == 5
+    assert picked["부동산"] == [] and picked["노후"] == []
+    assert all(i["field"] == "경제" for i in picked["경제"])
+
+
+def test_select_by_field_puts_each_issue_in_one_field_only():
+    arts = _two_outlet("c_m", "금리 인상에 집값 흔들")
+    picked = ns.select_by_field(arts, NOW, covered_titles=[], sent_cluster_ids=set())
+    hits = [f for f, items in picked.items() for i in items if i["cluster_id"] == "c_m"]
+    assert hits == ["경제"]
+
+
+def test_select_by_field_retirement_allows_single_outlet_within_48h():
+    nohu_old = [art("n1", "국민연금 개혁안 공개", "연합뉴스", "c_n", published="2026-11-27T18:00:00+00:00")]   # 30시간 전, 1곳
+    econ_single = [art("e1", "코스피 급등", "연합뉴스", "c_e")]                                              # 1곳
+    econ_old = _two_outlet("c_o", "환율 급락", published="2026-11-27T18:00:00+00:00")                       # 30시간 전, 2곳
+    picked = ns.select_by_field(nohu_old + econ_single + econ_old, NOW, covered_titles=[], sent_cluster_ids=set())
+    assert [i["cluster_id"] for i in picked["노후"]] == ["c_n"]
+    assert picked["경제"] == []
+
+
+def test_select_by_field_excludes_sent_and_covered_and_caps_sources():
+    arts = (_two_outlet("c_s", "코스피 급등") + _two_outlet("c_c", "환율 급락")
+            + [art(f"c_p{k}", "금리 동결 결정", src, "c_p") for k, src in enumerate(["연합뉴스", "경향신문", "동아일보", "SBS"])])
+    picked = ns.select_by_field(arts, NOW, covered_titles=["환율 급락의 배경"], sent_cluster_ids={"c_s"})
+    assert [i["cluster_id"] for i in picked["경제"]] == ["c_p"]
+    assert len(picked["경제"][0]["sources"]) == ns.MAX_SOURCES_PER_ISSUE
+
+
+def test_select_by_field_never_puts_one_cluster_in_two_fields_across_windows():
+    """48시간 창에서만 보이는 옛 기사 때문에 대표 분야가 달라져도 사건은 한 분야에만 들어간다(리뷰 재현)."""
+    arts = [art("d1", "금리 인상 환율", "연합뉴스", "c_d", published="2026-11-28T22:00:00+00:00"),
+            art("d2", "금리 환율", "경향신문", "c_d", published="2026-11-28T21:00:00+00:00"),
+            art("d3", "연금 퇴직 노인 정년", "동아일보", "c_d", published="2026-11-27T18:00:00+00:00")]
+    picked = ns.select_by_field(arts, NOW, covered_titles=[], sent_cluster_ids=set())
+    hits = [f for f, items in picked.items() for i in items if i["cluster_id"] == "c_d"]
+    assert len(hits) == 1
+
+
+def test_retirement_phrases_are_not_mistaken_for_aging_infrastructure():
+    assert ns.primary_field(issue_of("노후 주택연금 가입 늘었다")) == "노후"
+    assert ns.primary_field(issue_of("노후 공공 일자리 확대")) == "노후"
+    assert ns.primary_field(issue_of("노후 주거복지 강화")) == "노후"
+
+
+def test_pension_compound_word_is_not_triple_counted():
+    issue = issue_of("퇴직연금 수수료 인하")
+    assert ns._field_hits(issue)["노후"] == 2            # 연금 + 퇴직 (퇴직연금을 따로 또 세지 않음)
