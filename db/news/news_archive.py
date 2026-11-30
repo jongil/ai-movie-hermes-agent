@@ -66,6 +66,9 @@ HttpGet = Callable[[str, float], tuple[int, bytes]]
 
 # ── 요청 제한 ──────────────────────────────────────────────────────────
 
+_HOST_LABELS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+
+
 def is_allowed_article_url(url: str) -> bool:
     """http(s) + 허용 언론사 도메인(정확히 같거나 하위 도메인) + 기본 포트 + 계정 정보 없음 + IP 리터럴 아님."""
     try:
@@ -75,6 +78,8 @@ def is_allowed_article_url(url: str) -> bool:
     except ValueError:
         return False
     if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc or port not in ALLOWED_PORTS:
+        return False
+    if not _HOST_LABELS.fullmatch(host):  # ASCII 라벨만(\·%·공백·끝 점 등으로 검사기와 연결기 해석이 갈리지 않게)
         return False
     try:
         ipaddress.ip_address(host)

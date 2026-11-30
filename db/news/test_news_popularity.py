@@ -303,3 +303,8 @@ def test_hankyung_title_with_gt_in_attribute():
     html = ('<em class="rank">5</em><a href="https://www.hankyung.com/article/2026113012345" '
             'title="a>b">다섯 번째 기사</a>')
     assert np_.parse_hankyung_ranking(html) == [(5, "https://www.hankyung.com/article/2026113012345", "다섯 번째 기사")]
+
+
+def test_hankyung_unquoted_apostrophe_attribute_is_not_dropped():
+    html = ('<em class="rank1">1</em><a href="https://www.hankyung.com/article/2026113000009" title=it\'s>제목</a>')
+    assert np_.parse_hankyung_ranking(html) == [(1, "https://www.hankyung.com/article/2026113000009", "제목")]

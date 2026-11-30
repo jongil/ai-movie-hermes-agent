@@ -260,10 +260,11 @@ def parse_hankyung_ranking(html: str) -> list[tuple[int, str, str]]:
             continue
         rest = chunk[href.end():]
         tag_end = _OPEN_TAG_END.match(rest)
-        close = rest.find("</a>", tag_end.end()) if tag_end else -1
+        start = tag_end.end() if tag_end else rest.find(">") + 1   # 따옴표가 짝이 안 맞으면 첫 > 로 폴백
+        close = rest.find("</a>", start) if start > 0 else -1
         if close < 0:
             continue
-        title = re.sub(r"\s+", " ", _INNER_TAG.sub(" ", rest[tag_end.end():close])).strip()
+        title = re.sub(r"\s+", " ", _INNER_TAG.sub(" ", rest[start:close])).strip()
         url = href.group(1)
         if title and url not in seen:
             seen.add(url)
