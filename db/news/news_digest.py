@@ -33,7 +33,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -53,11 +52,12 @@ SEND_TIMEOUT_S = 60
 KST = timezone(timedelta(hours=9))
 _WEEKDAYS = "월화수목금토일"
 _MEDIA = re.compile(r"(media):", re.IGNORECASE)
-_URL_UNSAFE = re.compile(r"[\s|<>\[\]]")
+_URL_UNSAFE = re.compile(r"[\s|<>\[\]`*~]")
 FOOTER = '대본으로 만들려면 제작 채널에서 `"주제" 대본 써줘`라고 요청해 주세요.'
 CANDIDATES_PER_FIELD = 10     # 분야별 인기 재정렬 후보 수
 SHOW_PER_FIELD = 5            # 분야별 게시 수
 TITLE_MAX_CHARS = 200
+COUNT_CAP = 10 ** 12          # 조회·댓글 표시 상한(거대한 정수의 문자열 변환 오류 방지)
 SLACK_MAX_CHARS = 38_000      # hermes 슬랙 어댑터 상한 39,000(넘으면 잘림) → 넘기 전에 실패로 처리
 
 
@@ -93,8 +93,9 @@ def _kst_label(now: str) -> str:
 
 
 def _link(source: dict) -> str:
-    """슬랙 링크 `<url|이름>`. URL 안의 공백류·`|`·`<`·`>`는 퍼센트 인코딩(링크가 끊기거나 구분자로 읽히지 않게)."""
-    url = _URL_UNSAFE.sub(lambda m: quote(m.group(0), safe=""), source["url"])
+    """슬랙 링크 `<url|이름>`. URL 안의 공백류·`|`·`<`·`>`·`[`·`]`·마크다운 기호는 바이트 단위로 퍼센트 인코딩
+    (링크가 끊기거나 hermes 마크다운 변환에 걸리지 않게. quote는 `~`를 인코딩하지 않아 직접 한다)."""
+    url = _URL_UNSAFE.sub(lambda m: "".join(f"%{b:02X}" for b in m.group(0).encode("utf-8")), source["url"])
     return f"<{url}|{slack_escape(source['name'])}>"
 
 
@@ -102,13 +103,18 @@ def _link(source: dict) -> str:
 # 스킴(://)과 도메인 모양의 점은 전각으로 바꿔 자동 링크를 막는다(출처 링크는 허용 목록을 거친 것만 나가야 한다).
 _TITLE_FULLWIDTH = str.maketrans({"[": "［", "]": "］", "(": "（", ")": "）", "*": "＊", "_": "＿",
                                   "`": "｀", "~": "～", "@": "＠"})
-_SCHEME = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}):(?=//)")
-_DOMAIN_DOT = re.compile(r"(?i)(?<=[a-z0-9])\.(?=[a-z]{2,})")
+_SCHEME = re.compile(r":(?=//)")   # 스킴 앞 경계를 따지지 않는다(한글·숫자 뒤에 붙은 http://도 잡게)
+_DOMAIN_DOT = re.compile(r"(?i)(?<=[^\s.])\.(?=[a-z]{2,})")   # 한글·전각 뒤 도메인도
+
+
+def _plain(text: str) -> str:
+    """외부 텍스트 한 줄을 슬랙에서 링크·멘션·서식이 되지 않는 평문으로(제목·실패 알림 공통)."""
+    text = re.sub(r"\s+", " ", news_archive._CONTROL.sub("", str(text))).strip()
+    return _DOMAIN_DOT.sub("．", _SCHEME.sub("：", text)).translate(_TITLE_FULLWIDTH)
 
 
 def _title(issue: dict) -> str:
-    title = re.sub(r"\s+", " ", news_archive._CONTROL.sub("", str(issue.get("title", "")))).strip()
-    title = _DOMAIN_DOT.sub("．", _SCHEME.sub(r"\1：", title)).translate(_TITLE_FULLWIDTH)
+    title = _plain(issue.get("title", ""))
     return title if len(title) <= TITLE_MAX_CHARS else title[:TITLE_MAX_CHARS] + "…"
 
 
@@ -226,8 +232,10 @@ def record_digest(path: Path, digest_id: str, now: str, items: list[dict]) -> No
     _append(path, {
         "digest_id": digest_id, "status": "pending", "sent_at": now,
         "items": [{"no": no, "field": it.get("field"), "cluster_id": it["issue"]["cluster_id"],
-                   "title": it["issue"]["title"], "outlets": it["issue"]["outlets"],
-                   "sources": [{"name": s["name"], "url": s["url"]} for s in it["issue"]["sources"]],
+                   "title": news_archive._CONTROL.sub("", str(it["issue"]["title"])),   # 읽는 에이전트에 보이지 않는 문자 차단
+                   "outlets": it["issue"]["outlets"],
+                   "sources": [{"name": s["name"], "url": s["url"]} for s in it["issue"]["sources"]
+                               if isinstance(s.get("url"), str) and news_archive.is_allowed_article_url(s["url"])],
                    "popularity": _popularity_record(it["issue"].get("popularity"))}
                   for no, it in enumerate(items, 1)],
     })
@@ -284,17 +292,37 @@ def check_collect(collected: dict, sources: Path) -> None:
         raise RuntimeError(f"수집 실패 {len(errors)}/{total if total is not None else '?'}곳: {names}"[:150])
 
 
+def _clean_signals(got) -> dict:
+    """신호 형태 정규화: 순위는 1~1000 정수만, 유튜브는 dict이고 조회·댓글은 음이 아닌 정수(아니면 0)."""
+    data: dict = {"ranking": {}, "youtube": {}}
+    if not isinstance(got, dict):
+        return data
+    ranking, youtube = got.get("ranking"), got.get("youtube")
+    if isinstance(ranking, dict):
+        data["ranking"] = {k: v for k, v in ranking.items()
+                           if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 1000}
+    if isinstance(youtube, dict):
+        data["youtube"] = {k: {**v, "views": min(_int(v.get("views")) or 0, COUNT_CAP),
+                               "comments": min(_int(v.get("comments")) or 0, COUNT_CAP),
+                               "videos": v.get("videos") if isinstance(v.get("videos"), list) else []}
+                           for k, v in youtube.items() if isinstance(v, dict)}
+    return data
+
+
 def _with_popularity(paths: Paths, picked: dict, now: str, signals: Callable | None) -> tuple[dict, dict]:
     """인기 신호로 분야별 재정렬해 SHOW_PER_FIELD건만 남긴다. 신호 수집이 실패하면 선별 순서 그대로."""
     data: dict = {"ranking": {}, "youtube": {}}
     if signals is not None:
         try:
-            got = signals(paths, [i for issues in picked.values() for i in issues], now)
-            if isinstance(got, dict):
-                data = {k: got.get(k) if isinstance(got.get(k), dict) else {} for k in ("ranking", "youtube")}
+            data = _clean_signals(signals(paths, [i for issues in picked.values() for i in issues], now))
         except Exception as exc:  # noqa: BLE001 — 인기 신호는 선택 사항
             log.warning("인기 신호 건너뜀: %s", type(exc).__name__)
-    ranked = news_popularity.apply_popularity(picked, data, SHOW_PER_FIELD)
+    try:
+        ranked = news_popularity.apply_popularity(picked, data, SHOW_PER_FIELD)
+    except Exception as exc:  # noqa: BLE001 — 재정렬 실패면 선별 순서 그대로
+        log.warning("인기 재정렬 실패, 선별 순서 사용: %s", type(exc).__name__)
+        data = {"ranking": {}, "youtube": {}}
+        ranked = news_popularity.apply_popularity(picked, data, SHOW_PER_FIELD)
     counts = {"ranking": len(data.get("ranking") or {}), "youtube": len(data.get("youtube") or {})}
     return ranked, counts
 
@@ -304,7 +332,10 @@ def _archive(paths: Paths, ranked: dict, digest_id: str, now: str, archive: Call
     if archive is None:
         return None
     try:
-        return archive(paths, ranked, digest_id, now)
+        result = archive(paths, ranked, digest_id, now)
+        if isinstance(result, dict) and "error" in result:   # 외부 텍스트가 결과 JSON에 링크 형태로 남지 않게
+            result = {**result, "error": _plain(str(result["error"]))[:200]}
+        return result
     except Exception as exc:  # noqa: BLE001
         log.warning("본문 보관 실패: %s", type(exc).__name__)
         return {"error": type(exc).__name__, "added": 0}   # 외부 텍스트(URL 등)는 결과 JSON에 남기지 않는다
@@ -343,11 +374,11 @@ def run_digest(paths: Paths, now: str, collect: Callable, select: Callable, send
         try:
             return _pipeline(paths, now, collect, select, send, dry_run, signals, archive)
         except Exception as exc:  # noqa: BLE001 — cron 진입점: 어떤 실패든 알리고 끝낸다
-            error = f"{type(exc).__name__}: {str(exc)[:150]}"
+            error = _plain(f"{type(exc).__name__}: {str(exc)[:150]}")   # 알림·로그·결과 JSON 모두 평문
             log.error("다이제스트 실패: %s", error)
             if not dry_run:
                 try:
-                    send(neutralize_directives(slack_escape(f"[뉴스 다이제스트 실패] {error}")))
+                    send(neutralize_directives(slack_escape(f"[뉴스 다이제스트 실패] {_plain(error)}")))
                 except Exception:  # noqa: BLE001
                     log.error("실패 알림도 보내지 못함")
             return {"sent": False, "error": error}
