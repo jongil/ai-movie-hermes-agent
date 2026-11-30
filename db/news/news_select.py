@@ -23,13 +23,14 @@ FIELD_KEYWORDS = {
     "부동산": ("집값", "전세", "월세", "청약", "종부세", "재건축", "아파트", "주택", "분양", "공시가"),
     "정책": ("정부", "국회", "법안", "개정", "예산", "세금", "세제", "규제", "지원금", "정책"),
     "노후": ("연금", "국민연금", "노후", "은퇴", "고령", "퇴직", "기초연금",
-             "퇴직연금", "IRP", "요양", "치매", "상속", "증여", "노인", "정년", "시니어", "중장년", "실버"),
+             "IRP", "요양", "치매", "상속", "증여", "노인", "정년", "시니어", "중장년", "실버"),
     "AI·일자리": ("AI", "인공지능", "일자리", "고용", "채용", "실업", "반도체", "임금", "노동"),
 }
 # 분야별로 키워드를 세기 전에 지우는 표현. '노후(老朽)' 시설·건물 기사가 노후(老後) 분야로 잡히던 오매칭(실측)
 FIELD_EXCLUDES = {
-    "노후": re.compile(r"노후(?:화|\s*(?:산단|산업단지|공단|건물|건축물|시설|설비|주택|아파트|빌라|주거지?|단지|청사|"
-                       r"배관|교량|도로|상하수도|하수관|차량|경유차|선박|원전|인프라|간판|계획도시|도심|공공)|로\s*(?:교체|철거|폐쇄))"),
+    # 주택연금·건물주·공공 일자리·주거복지 같은 노후(老後) 표현은 남기려고 모호한 낱말은 뒤를 막거나 뺐다(리뷰 지적)
+    "노후": re.compile(r"노후(?:화|\s*(?:산단|산업단지|공단|건물(?!주)|건축물|시설|설비|주택(?!연금)|아파트|빌라|단지|청사|"
+                       r"배관|교량|도로|상하수도|하수관|차량|경유차|선박|원전|인프라|간판|계획도시|도심)|로\s*(?:교체|철거|폐쇄))"),
 }
 # 분야별 선별 기준(없으면 기본값). 노후는 후보가 적어 1곳 보도·48시간까지 본다(실측 24h 1~4건)
 MIN_OUTLETS_BY_FIELD = {"노후": 1}
@@ -136,15 +137,18 @@ def select_by_field(articles: list[dict], now: str, covered_titles: list[str], s
     사건은 대표 분야 하나에만 들어간다. 분야마다 최소 보도 언론사 수·시간 창이 다를 수 있다
     (MIN_OUTLETS_BY_FIELD, HOURS_BY_FIELD). 각 이슈에는 "field"를 붙이고 sources는 최대 3곳.
     """
-    issues_by_hours = {h: build_issues(articles, now, h)
-                       for h in {HOURS_BY_FIELD.get(f, DEFAULT_HOURS) for f in FIELD_KEYWORDS}}
+    windows = {HOURS_BY_FIELD.get(f, DEFAULT_HOURS) for f in FIELD_KEYWORDS}
+    issues_by_hours = {h: build_issues(articles, now, h) for h in windows}
+    # 대표 분야는 가장 넓은 창의 제목으로 사건마다 한 번만 정한다. 창마다 따로 정하면 옛 기사 제목 때문에
+    # 같은 사건이 두 분야에 들어갈 수 있다(리뷰 재현: 24h는 경제, 48h는 노후)
+    field_of = {i["cluster_id"]: primary_field(i) for i in issues_by_hours[max(windows)]}
     picked: dict[str, list[dict]] = {}
     for field in FIELD_KEYWORDS:
         min_outlets = MIN_OUTLETS_BY_FIELD.get(field, MIN_OUTLETS)
         candidates = [i for i in issues_by_hours[HOURS_BY_FIELD.get(field, DEFAULT_HOURS)]
                       if len(i["outlets"]) >= min_outlets
                       and i["cluster_id"] not in sent_cluster_ids
-                      and primary_field(i) == field
+                      and field_of.get(i["cluster_id"]) == field
                       and not _is_covered(i, covered_titles)]
         ranked = sorted(candidates, key=lambda i: score(i, now), reverse=True)[:per_field]
         picked[field] = [{**i, "field": field, "sources": i["sources"][:MAX_SOURCES_PER_ISSUE]} for i in ranked]

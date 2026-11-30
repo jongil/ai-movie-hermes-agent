@@ -182,3 +182,24 @@ def test_select_by_field_excludes_sent_and_covered_and_caps_sources():
     picked = ns.select_by_field(arts, NOW, covered_titles=["환율 급락의 배경"], sent_cluster_ids={"c_s"})
     assert [i["cluster_id"] for i in picked["경제"]] == ["c_p"]
     assert len(picked["경제"][0]["sources"]) == ns.MAX_SOURCES_PER_ISSUE
+
+
+def test_select_by_field_never_puts_one_cluster_in_two_fields_across_windows():
+    """48시간 창에서만 보이는 옛 기사 때문에 대표 분야가 달라져도 사건은 한 분야에만 들어간다(리뷰 재현)."""
+    arts = [art("d1", "금리 인상 환율", "연합뉴스", "c_d", published="2026-11-28T22:00:00+00:00"),
+            art("d2", "금리 환율", "경향신문", "c_d", published="2026-11-28T21:00:00+00:00"),
+            art("d3", "연금 퇴직 노인 정년", "동아일보", "c_d", published="2026-11-27T18:00:00+00:00")]
+    picked = ns.select_by_field(arts, NOW, covered_titles=[], sent_cluster_ids=set())
+    hits = [f for f, items in picked.items() for i in items if i["cluster_id"] == "c_d"]
+    assert len(hits) == 1
+
+
+def test_retirement_phrases_are_not_mistaken_for_aging_infrastructure():
+    assert ns.primary_field(issue_of("노후 주택연금 가입 늘었다")) == "노후"
+    assert ns.primary_field(issue_of("노후 공공 일자리 확대")) == "노후"
+    assert ns.primary_field(issue_of("노후 주거복지 강화")) == "노후"
+
+
+def test_pension_compound_word_is_not_triple_counted():
+    issue = issue_of("퇴직연금 수수료 인하")
+    assert ns._field_hits(issue)["노후"] == 2            # 연금 + 퇴직 (퇴직연금을 따로 또 세지 않음)
