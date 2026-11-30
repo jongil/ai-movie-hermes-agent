@@ -459,3 +459,17 @@ def test_host_must_be_plain_ascii_labels():
 
 def test_non_ascii_url_is_refused_even_if_lowercase_maps_to_ascii():
     assert not na.is_allowed_article_url("https://www.Korea.chosun.com/x")   # KELVIN SIGN K
+
+
+def test_archive_stops_network_after_time_budget(tmp_path):
+    """총 예산을 넘기면 남은 이슈는 네트워크 없이 RSS 요약문으로 기록한다(cron 제한 안에서 끝나게)."""
+    pages = {"https://www.hani.co.kr/a": (200, ARTICLE_HTML), "https://www.yna.co.kr/b": (200, ARTICLE_HTML)}
+    get, calls = make_get(pages)
+    ticks = iter([0, 0, 1000, 1000, 1000, 1000])
+    a = issue("c_a", "코스피 급등", [("한겨레", "https://www.hani.co.kr/a")])
+    b = issue("c_b", "국민연금 개혁", [("연합뉴스", "https://www.yna.co.kr/b")])
+    res = na.archive({"경제": [a, b]}, "d1", NOW_EVENING, get=get, root=tmp_path,
+                     budget_s=600, clock=lambda: next(ticks, 1000))
+    rows = [json.loads(l) for l in (tmp_path / "2026" / "2026-11-30.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["body_source"] for r in rows] == ["article", "rss_snippet"]
+    assert not any("yna.co.kr/b" in c for c in calls) and res["over_budget"] is True

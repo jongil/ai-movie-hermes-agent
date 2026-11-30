@@ -49,8 +49,9 @@ python3 news_digest.py run                  # 수집 → 선별 → 뉴스 채�
 - 인기 신호가 있으면 `인기: 유튜브 조회 N · 댓글 N · 한경 많이 본 N위` 줄을 붙인다. **수치만** 올린다(영상 제목·채널명 같은 외부 텍스트는 슬랙에 올리지 않음). 인기 신호 수집이 실패하면 선별 순서 그대로 게시한다.
 - 출처 링크는 기사 도메인 허용 목록(`news_archive.is_allowed_article_url`)을 통과한 것만 올린다. 없으면 `링크 없음`. 제목은 200자에서 자른다.
 - 메시지가 38,000자를 넘으면 잘라서 올리지 않고 실패로 처리한다(hermes 슬랙 상한 39,000자).
-- `digests.jsonl`의 `items`는 평평한 목록 그대로이고 `field`와 인기 수치(`popularity`: score·hankyung_rank·youtube_views·youtube_comments)가 더해졌다.
-- 게시가 확실히 성공한 회차만 선정 기사 본문을 `archive/`에 보관한다. 보관 실패는 게시 결과를 바꾸지 않고 cron 결과 JSON의 `archive`에만 남는다. 타임아웃(pending) 회차는 보관하지 않는다.
+- `digests.jsonl`의 `items`는 평평한 목록 그대로이고 `field`와 인기 수치(`popularity`: score·hankyung_rank·youtube_views·youtube_comments)가 더해졌다. 제목은 보이지 않는 문자를 지우고, 출처는 허용 목록을 통과한 것만 기록한다(trend-researcher가 읽는 파일).
+- 인기 신호 형태가 이상하면(순위가 1~1000 정수가 아님, 유튜브 값이 dict가 아님 등) 그 값은 버리고, 재정렬이 실패하면 선별 순서 그대로 올린다. 실패 알림도 제목과 같은 평문 변환을 거친다.
+- 게시가 확실히 성공한 회차만 선정 기사 본문을 `archive/`에 보관한다. 보관 실패는 게시 결과를 바꾸지 않고 cron 결과 JSON의 `archive`에만 남는다. 타임아웃(pending) 회차는 보관하지 않는다. 보관 1회 총 시간 예산은 600초이고, 넘기면 남은 기사는 네트워크 요청 없이 RSS 요약문으로 기록한다(결과에 `over_budget`).
 - 보관 위치는 운영 폴더 안 `db/news/archive/`(대표님 결정 2026-11-30). 에이전트가 터미널 도구로 읽을 수 있으므로 접근 차단은 별도 과제다.
 
 ## 다이제스트 규칙 (Phase 2)

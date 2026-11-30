@@ -51,6 +51,7 @@ MAX_DEPTH = 200               # 파싱 상한(이상한 HTML로 CPU를 묶지 �
 MAX_TAGS = 100_000
 PARSE_BUDGET_S = 5.0
 ISOLATED_TIMEOUT_S = 8.0      # 별도 프로세스 벽시계 상한
+ARCHIVE_BUDGET_S = 600        # 보관 1회 총 네트워크 예산(cron 제한 3600초 안에서 끝나게). 넘기면 RSS 요약문
 ISOLATED_CPU_S = 6            # 별도 프로세스 CPU 상한(초)
 ISOLATED_MEM_BYTES = 512 * 1024 * 1024  # 별도 프로세스 주소 공간 상한(512MB)
 ISOLATED_ENV = {"PATH": os.defpath, "LC_ALL": "C.UTF-8"}  # 자식에게 넘기는 환경(비밀 변수 없음)
@@ -338,11 +339,17 @@ def decode_html(raw: bytes) -> str:
 
 # ── 수집 ──────────────────────────────────────────────────────────────
 
-def fetch_body(issue: dict, get: HttpGet, robots: RobotsCache | None = None) -> dict:
-    """출처를 순서대로 시도해 첫 번째로 충분한 본문을 쓴다. 모두 실패하면 첫 출처의 RSS 요약문. 예외를 내지 않는다."""
+def fetch_body(issue: dict, get: HttpGet, robots: RobotsCache | None = None,
+               expired: Callable[[], bool] | None = None) -> dict:
+    """출처를 순서대로 시도해 첫 번째로 충분한 본문을 쓴다. 모두 실패하면 첫 출처의 RSS 요약문. 예외를 내지 않는다.
+
+    expired()가 참이 되면(총 시간 예산 초과) 남은 출처는 요청하지 않고 RSS 요약문으로 끝낸다.
+    """
     robots = robots or RobotsCache(get)
     sources = [s for s in (issue.get("sources") or []) if isinstance(s, dict)]
     for src in sources:
+        if expired is not None and expired():
+            break
         url = src.get("url") if isinstance(src.get("url"), str) else ""
         if not is_allowed_article_url(url):
             log.info("허용 목록 밖 URL이라 본문 건너뜀: %s", _short(url))
@@ -502,25 +509,32 @@ def render_markdown(date: str, rows: list[dict]) -> str:
     return "\n".join(out) + "\n"
 
 
-def _archive_locked(picked: dict, digest_id: str, now: str, get: HttpGet, jsonl: Path, md: Path) -> dict:
+def _archive_locked(picked: dict, digest_id: str, now: str, get: HttpGet, jsonl: Path, md: Path,
+                    budget_s: float = 0, clock: Callable[[], float] = time.monotonic) -> dict:
     day = _kst(now).date().isoformat()
     raw, rows = _read_lines(jsonl)
     if any(r.get("digest_id") == digest_id for r in rows):
         md_ok = md.exists() or _write_markdown(md, day, rows)
         return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": True, **({} if md_ok else {"md_error": True})}
     robots = RobotsCache(get)
+    start = clock()
+    expired = (lambda: clock() - start > budget_s) if budget_s > 0 else None
     new = []
     for field, issues in picked.items():
         for k, it in enumerate(issues or []):
             try:
-                new.append(_record(field, k + 1, it, fetch_body(it, get, robots), digest_id, now))
+                new.append(_record(field, k + 1, it, fetch_body(it, get, robots, expired), digest_id, now))
             except Exception as exc:  # noqa: BLE001 — 깨진 이슈 하나만 건너뛴다
                 log.warning("보관 건너뜀(%s %d번): %r", field, k + 1, str(exc)[:200])
     if not new:
         return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": False}
     _atomic_write(jsonl, b"\n".join(raw + [_dumps(r) for r in new]) + b"\n")
     md_ok = _write_markdown(md, day, rows + new)
-    return {"jsonl": str(jsonl), "md": str(md), "added": len(new), "skipped": False, **({} if md_ok else {"md_error": True})}
+    over = expired is not None and expired()
+    if over:
+        log.warning("본문 보관 시간 예산 %.0f초 초과: 남은 기사는 RSS 요약문으로 기록", budget_s)
+    return {"jsonl": str(jsonl), "md": str(md), "added": len(new), "skipped": False,
+            **({} if md_ok else {"md_error": True}), **({"over_budget": True} if over else {})}
 
 
 def _write_markdown(md: Path, day: str, rows: list[dict]) -> bool:
@@ -534,7 +548,8 @@ def _write_markdown(md: Path, day: str, rows: list[dict]) -> bool:
 
 
 def archive(picked: dict[str, list[dict]], digest_id: str, now: str, get: HttpGet | None = None,
-            root: str | Path = ARCHIVE_DIR) -> dict:
+            root: str | Path = ARCHIVE_DIR, budget_s: float = ARCHIVE_BUDGET_S,
+            clock: Callable[[], float] = time.monotonic) -> dict:
     """선정 기사({분야: [이슈]})의 본문을 받아 그날 파일에 덧붙인다. 같은 digest_id면 아무것도 하지 않는다.
 
     결과: {"jsonl", "md", "added", "skipped"} 또는 실패 시 {"error", "added": 0}. 예외를 내지 않는다.
@@ -552,7 +567,7 @@ def archive(picked: dict[str, list[dict]], digest_id: str, now: str, get: HttpGe
             except BlockingIOError:
                 return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": False, "busy": True}
             get = get or throttled(safe_get, time.sleep, time.monotonic)
-            return _archive_locked(picked, digest_id, now, get, jsonl, md)
+            return _archive_locked(picked, digest_id, now, get, jsonl, md, budget_s, clock)
     except Exception as exc:  # noqa: BLE001 — 다이제스트를 막지 않는다
         log.warning("본문 보관 실패: %r", str(exc)[:200])
         return {"error": str(exc)[:200], "added": 0}
