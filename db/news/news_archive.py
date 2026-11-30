@@ -71,6 +71,8 @@ _HOST_LABELS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:
 
 def is_allowed_article_url(url: str) -> bool:
     """http(s) + 허용 언론사 도메인(정확히 같거나 하위 도메인) + 기본 포트 + 계정 정보 없음 + IP 리터럴 아님."""
+    if not isinstance(url, str) or not url.isascii():   # .lower()가 일부 비ASCII(켈빈 K 등)를 ASCII로 바꾸므로 먼저 거른다
+        return False
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()

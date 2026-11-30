@@ -33,7 +33,7 @@ def test_format_message_header_items_links_and_footer():
 
 def test_format_message_escapes_slack_control_characters():
     msg = nd.format_message(one(issue("c1", "A&B <속보> 금리 <!channel> <@U123>")), NOW)
-    assert "A&amp;B &lt;속보&gt; 금리 &lt;!channel&gt; &lt;@U123&gt;" in msg
+    assert "A&amp;B &lt;속보&gt; 금리 &lt;!channel&gt; &lt;＠U123&gt;" in msg
 
 
 def test_format_message_evening_label():
@@ -311,7 +311,7 @@ def test_archive_failure_does_not_change_sent_status_or_alert(tmp_path):
     deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
     deps.archive = lambda *a: (_ for _ in ()).throw(RuntimeError("disk"))
     res = run(deps)
-    assert res["sent"] is True and "disk" in res["archive"]["error"]
+    assert res["sent"] is True and res["archive"]["error"] == "RuntimeError"
     assert [r["status"] for r in _rows(deps)] == ["pending", "sent"] and len(deps.sent) == 1
 
 
@@ -359,3 +359,61 @@ def test_items_in_a_field_are_separated_by_blank_line():
     lines = nd.format_message(one(issue("c1", "첫째"), issue("c2", "둘째")), NOW).splitlines()
     second = next(k for k, ln in enumerate(lines) if ln.startswith("*2. "))
     assert lines[second - 1] == "" and lines[second - 2].startswith("출처:")
+
+
+# ---- 4B 리뷰 반영 ----
+
+def test_title_cannot_carry_links_mentions_or_break_bold():
+    title = "속보 [로그인](https://evil.example/x) www.evil.example/y naver.com @channel *굵게* _기울_ ~취소~ `코드`"
+    msg = nd.format_message(one(issue("c1", title)), NOW)
+    line = next(ln for ln in msg.splitlines() if ln.startswith("*1. "))
+    inner = line[len("*1. "):line.rindex("*  · 보도")]
+    assert not any(ch in inner for ch in "[]()*_~`@")
+    assert "://" not in inner and "www." not in inner and "evil.example" not in inner and "naver.com" not in inner
+    assert "속보" in inner and "로그인" in inner
+
+
+def test_title_strips_invisible_and_bidi_chars():
+    msg = nd.format_message(one(issue("c1", "코스​피‮ 급등")), NOW)
+    assert "*1. 코스피 급등*" in msg
+
+
+def test_title_keeps_korean_brackets_readable():
+    msg = nd.format_message(one(issue("c1", "[속보] 코스피 3.5% 급등(종합)")), NOW)
+    assert "*1. ［속보］ 코스피 3.5% 급등（종합）*" in msg
+
+
+def test_failure_notice_is_slack_escaped(tmp_path):
+    deps = Deps(tmp_path, [], collect_error=OSError("<!channel> <https://evil.example|클릭>"))
+    run(deps)
+    assert "<!channel>" not in deps.sent[0] and "<https://evil" not in deps.sent[0]
+
+
+def test_link_brackets_are_percent_encoded():
+    out = nd._link({"url": "https://www.yna.co.kr/a[[b]]", "name": "연합"})
+    assert "[" not in out.split("|")[0] and "%5B%5B" in out
+
+
+def test_bad_signal_shapes_do_not_break_digest(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
+    deps.signal_data = {"ranking": None, "youtube": None}
+    assert run(deps)["sent"] is True
+
+
+def test_infinite_number_is_not_shown():
+    it = {**issue("c1", "x"), "popularity": {"youtube": {"views": float("inf"), "comments": 1}, "hankyung_rank": None}}
+    assert "유튜브 조회" not in nd.format_message(one(it), NOW)
+
+
+def test_unknown_field_keys_are_ignored_everywhere(tmp_path):
+    deps = Deps(tmp_path, {"경제": [issue("c1", "코스피 급등")], "연예": [issue("c9", "엉뚱")]})
+    res = run(deps)
+    (picked, _), = deps.archived
+    assert res["items"] == 1 and {k for k, v in picked.items() if v} == {"경제"} and "연예" not in picked
+    assert "엉뚱" not in deps.sent[0]
+
+
+def test_archive_error_keeps_only_exception_type(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
+    deps.archive = lambda *a: (_ for _ in ()).throw(RuntimeError("https://evil.example 외부 텍스트"))
+    assert run(deps)["archive"]["error"] == "RuntimeError"

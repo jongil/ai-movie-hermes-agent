@@ -53,7 +53,7 @@ SEND_TIMEOUT_S = 60
 KST = timezone(timedelta(hours=9))
 _WEEKDAYS = "월화수목금토일"
 _MEDIA = re.compile(r"(media):", re.IGNORECASE)
-_URL_UNSAFE = re.compile(r"[\s|<>]")
+_URL_UNSAFE = re.compile(r"[\s|<>\[\]]")
 FOOTER = '대본으로 만들려면 제작 채널에서 `"주제" 대본 써줘`라고 요청해 주세요.'
 CANDIDATES_PER_FIELD = 10     # 분야별 인기 재정렬 후보 수
 SHOW_PER_FIELD = 5            # 분야별 게시 수
@@ -98,8 +98,17 @@ def _link(source: dict) -> str:
     return f"<{url}|{slack_escape(source['name'])}>"
 
 
+# 제목(외부 입력)이 슬랙에서 링크·멘션·서식이 되지 않게: 마크다운 기호는 전각으로 바꿔 읽을 수 있게 두고,
+# 스킴(://)과 도메인 모양의 점은 전각으로 바꿔 자동 링크를 막는다(출처 링크는 허용 목록을 거친 것만 나가야 한다).
+_TITLE_FULLWIDTH = str.maketrans({"[": "［", "]": "］", "(": "（", ")": "）", "*": "＊", "_": "＿",
+                                  "`": "｀", "~": "～", "@": "＠"})
+_SCHEME = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}):(?=//)")
+_DOMAIN_DOT = re.compile(r"(?i)(?<=[a-z0-9])\.(?=[a-z]{2,})")
+
+
 def _title(issue: dict) -> str:
-    title = re.sub(r"\s+", " ", str(issue.get("title", ""))).strip()
+    title = re.sub(r"\s+", " ", news_archive._CONTROL.sub("", str(issue.get("title", "")))).strip()
+    title = _DOMAIN_DOT.sub("．", _SCHEME.sub(r"\1：", title)).translate(_TITLE_FULLWIDTH)
     return title if len(title) <= TITLE_MAX_CHARS else title[:TITLE_MAX_CHARS] + "…"
 
 
@@ -108,7 +117,7 @@ def _int(value) -> int | None:
         return None
     try:
         return max(0, int(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -275,7 +284,9 @@ def _with_popularity(paths: Paths, picked: dict, now: str, signals: Callable | N
     data: dict = {"ranking": {}, "youtube": {}}
     if signals is not None:
         try:
-            data = signals(paths, [i for issues in picked.values() for i in issues], now) or data
+            got = signals(paths, [i for issues in picked.values() for i in issues], now)
+            if isinstance(got, dict):
+                data = {k: got.get(k) if isinstance(got.get(k), dict) else {} for k in ("ranking", "youtube")}
         except Exception as exc:  # noqa: BLE001 — 인기 신호는 선택 사항
             log.warning("인기 신호 건너뜀: %s", type(exc).__name__)
     ranked = news_popularity.apply_popularity(picked, data, SHOW_PER_FIELD)
@@ -291,14 +302,15 @@ def _archive(paths: Paths, ranked: dict, digest_id: str, now: str, archive: Call
         return archive(paths, ranked, digest_id, now)
     except Exception as exc:  # noqa: BLE001
         log.warning("본문 보관 실패: %s", type(exc).__name__)
-        return {"error": f"{type(exc).__name__}: {str(exc)[:150]}", "added": 0}
+        return {"error": type(exc).__name__, "added": 0}   # 외부 텍스트(URL 등)는 결과 JSON에 남기지 않는다
 
 
 def _pipeline(paths: Paths, now: str, collect: Callable, select: Callable, send: Callable, dry_run: bool,
               signals: Callable | None = None, archive: Callable | None = None) -> dict:
     collected = collect(paths.store, paths.sources, now)
     check_collect(collected, paths.sources)
-    picked = select(paths, now)
+    raw = select(paths, now) or {}
+    picked = {f: list(raw.get(f) or []) for f in news_select.FIELD_KEYWORDS}   # 분야 외 키는 무시
     if not any(picked.values()):
         return {"sent": False, "reason": "기준을 넘는 새 이슈 없음", "collect": collected}
     ranked, counts = _with_popularity(paths, picked, now, signals)
@@ -330,7 +342,7 @@ def run_digest(paths: Paths, now: str, collect: Callable, select: Callable, send
             log.error("다이제스트 실패: %s", error)
             if not dry_run:
                 try:
-                    send(neutralize_directives(f"[뉴스 다이제스트 실패] {error}"))
+                    send(neutralize_directives(slack_escape(f"[뉴스 다이제스트 실패] {error}")))
                 except Exception:  # noqa: BLE001
                     log.error("실패 알림도 보내지 못함")
             return {"sent": False, "error": error}

@@ -455,3 +455,7 @@ def test_host_must_be_plain_ascii_labels():
                 "https://www.yna.co.kr./x", "https://xn--evil_.yna.co.kr/x"):
         assert not na.is_allowed_article_url(url), url
     assert na.is_allowed_article_url("https://news.sbs.co.kr/news/endPage.do?news_id=N1")
+
+
+def test_non_ascii_url_is_refused_even_if_lowercase_maps_to_ascii():
+    assert not na.is_allowed_article_url("https://www.Korea.chosun.com/x")   # KELVIN SIGN K
