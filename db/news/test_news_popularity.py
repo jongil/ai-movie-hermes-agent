@@ -146,14 +146,14 @@ def item(vid, title, published):
 
 
 def test_fetch_channel_videos_stops_at_cutoff_and_isolates_failed_channel(tmp_path, caplog):
-    pages = {"UU_ok": [{"items": [item("v1", "새 영상", "2026-11-30T10:00:00Z"), item("v2", "옛 영상", "2026-11-27T10:00:00Z")],
+    pages = {"UU_ok": [{"items": [item("VVVVVVVVVV1", "새 영상", "2026-11-30T10:00:00Z"), item("VVVVVVVVVV2", "옛 영상", "2026-11-27T10:00:00Z")],
                         "nextPageToken": "1"},
-                       {"items": [item("v9", "더 옛 영상", "2026-11-26T10:00:00Z")]}]}
+                       {"items": [item("VVVVVVVVVV9", "더 옛 영상", "2026-11-26T10:00:00Z")]}]}
     get, calls = fake_youtube(pages)
     led = np_.UsageLedger(tmp_path / "u.json", today="2026-11-30", cap=100)
     with caplog.at_level(logging.WARNING):
         vids = np_.fetch_channel_videos(get, KEY, {"좋은채널": "UU_ok", "없는채널": "UU_missing"}, NOW, led, hours=48)
-    assert [v["id"] for v in vids] == ["v1"]
+    assert [v["id"] for v in vids] == ["VVVVVVVVVV1"]
     assert sum("/playlistItems" in c for c in calls) == 2       # 컷오프 넘은 페이지에서 멈춤(UU_ok 1 + 실패 1)
     assert "없는채널" in caplog.text and KEY not in caplog.text
 
@@ -181,7 +181,7 @@ def test_collect_signals_skips_youtube_when_quota_exhausted(tmp_path):
         if "hankyung" in url:
             return 503, b""
         return get(url, timeout)
-    sig = np_.collect_signals([issue("c1", "제목")], NOW, get=get_all, api_key=KEY, usage_path=usage)
+    sig = np_.collect_signals([issue("c1", "제목")], NOW, get=get_all, api_key=KEY, usage_path=usage, api_get=get_all)
     assert sig == {"ranking": {}, "youtube": {}}
     assert not any("googleapis" in c for c in calls)
 
@@ -190,7 +190,7 @@ def test_collect_signals_never_raises_and_never_logs_key(tmp_path, caplog):
     def boom(url, timeout):
         raise OSError(f"연결 실패 {url}")
     with caplog.at_level(logging.WARNING):
-        sig = np_.collect_signals([issue("c1", "제목")], NOW, get=boom, api_key=KEY, usage_path=tmp_path / "u.json")
+        sig = np_.collect_signals([issue("c1", "제목")], NOW, get=boom, api_key=KEY, usage_path=tmp_path / "u.json", api_get=boom)
     assert sig == {"ranking": {}, "youtube": {}}
     assert KEY not in caplog.text
 
@@ -202,3 +202,104 @@ def test_extra_videos_need_stronger_match_than_the_best_one():
             {"channel": "MBCNEWS", "id": "b", "title": "인터넷우체국도 뚫렸다…전산망 보안 비상"}]                # 0.26, 다른 사건
     sig = np_.youtube_signal(it, vids, {"a": {"views": 205, "comments": 0}, "b": {"views": 25755, "comments": 0}})
     assert [v["id"] for v in sig["videos"]] == ["a"]
+
+
+# ── Phase 4A 보강 (Phase 2 리뷰 이월) ─────────────────────────────────
+
+def test_hankyung_parser_does_not_shift_rank_to_next_item():
+    html = """<li><em class="rank txt-num">1</em><h2><a class="t" data-x="1" href="https://www.hankyung.com/article/aaa111">
+    <span>첫째 기사</span></a></h2></li>
+    <li><em class="rank txt-num">2</em><h2><a href="https://www.hankyung.com/article/bbb222?utm=x#c">둘째 기사</a></h2></li>"""
+    ranking = np_.parse_hankyung_ranking(html)
+    assert (2, "https://www.hankyung.com/article/bbb222", "둘째 기사") in ranking
+    assert all(not (r == 1 and "bbb222" in u) for r, u, _ in ranking)      # 1위가 둘째 기사에 붙지 않는다
+
+
+def test_hankyung_parser_is_linear_on_hostile_input():
+    import time
+    start = time.monotonic()
+    np_.parse_hankyung_ranking('<em class="rank">1</em>' * 100_000)
+    assert time.monotonic() - start < 2
+
+
+def test_negative_or_bad_stats_never_break_scoring(tmp_path):
+    it = issue("c1", "10월 소비·생산·투자, 두달만에 트리플 감소")
+    vids = [{"channel": "SBS 뉴스", "id": "AAAAAAAAAAA", "title": "10월 소비·생산·투자 트리플 감소…소매판매 최대 폭"}]
+    sig = np_.youtube_signal(it, vids, {"AAAAAAAAAAA": {"views": -5, "comments": -1}})
+    assert np_.popularity_score(it, rank=None, youtube=sig) >= 0
+    np_.apply_popularity({"경제": [it]}, {"ranking": {}, "youtube": {"c1": {"views": -9, "comments": -9}}}, per_field=5)
+
+
+def test_fetch_video_stats_isolates_bad_items(tmp_path):
+    def get(url, timeout):
+        items = [{"statistics": {"viewCount": "5"}},                                   # id 없음
+                 {"id": "BBBBBBBBBBB", "statistics": {"viewCount": "abc"}},             # 숫자 아님
+                 {"id": "CCCCCCCCCCC", "statistics": {"viewCount": "-3", "commentCount": "2"}},
+                 {"id": "DDDDDDDDDDD", "statistics": {"viewCount": "100", "commentCount": "4"}}]
+        return 200, json.dumps({"items": items}).encode()
+    led = np_.UsageLedger(tmp_path / "u.json", today="2026-11-30", cap=10)
+    stats = np_.fetch_video_stats(get, KEY, ["BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"], led)
+    assert stats["DDDDDDDDDDD"] == {"views": 100, "comments": 4}
+    assert stats["CCCCCCCCCCC"]["views"] == 0 and "BBBBBBBBBBB" not in stats
+
+
+def test_usage_ledger_negative_units_do_not_grant_unlimited_budget(tmp_path):
+    p = tmp_path / "u.json"
+    p.write_text(json.dumps({"date": "2026-11-30", "units": -99999}), encoding="utf-8")
+    led = np_.UsageLedger(p, today="2026-11-30", cap=10)
+    assert led.try_spend(10) and not led.try_spend(1)
+
+
+def test_redact_also_hides_url_encoded_key():
+    key = "abc+def/ghi="
+    from urllib.parse import quote
+    assert key not in np_.redact(f"x {key} y", key) and quote(key, safe="") not in np_.redact(f"x {quote(key, safe='')} y", key)
+
+
+def test_invalid_video_ids_are_dropped(tmp_path):
+    pages = {"UU_ok": [{"items": [item("bad id!", "트리플 감소 영상", "2026-11-30T10:00:00Z"),
+                                  item("EEEEEEEEEEE", "정상 영상", "2026-11-30T10:00:00Z")]}]}
+    get, _ = fake_youtube(pages)
+    led = np_.UsageLedger(tmp_path / "u.json", today="2026-11-30", cap=100)
+    vids = np_.fetch_channel_videos(get, KEY, {"채널": "UU_ok"}, NOW, led, hours=48)
+    assert [v["id"] for v in vids] == ["EEEEEEEEEEE"]
+
+
+def test_api_requests_do_not_follow_redirects():
+    import urllib.error
+    import pytest
+    with pytest.raises(urllib.error.URLError):
+        np_._NoRedirect().redirect_request(None, None, 302, "Found", {}, "http://evil.example/?key=x")
+
+
+def test_one_bad_issue_does_not_drop_all_signals(tmp_path):
+    def get(url, timeout):
+        if url.endswith("/robots.txt"):
+            return 404, b""
+        return 200, RANKING_HTML.encode()
+    good, bad = issue("c2", "코스피 6% 급등 마감"), {"cluster_id": "c_bad", "titles": [], "outlets": [], "sources": []}
+    sig = np_.collect_signals([bad, good], NOW, get=get, api_key=None, usage_path=tmp_path / "u.json")
+    assert sig["ranking"] == {"c2": 2}
+
+
+# ── Phase 4A 리뷰 반영 ─────────────────────────────────────────────────
+
+def test_injected_get_is_never_used_for_youtube_api(tmp_path, monkeypatch):
+    """한경용 get을 넘겨도 키가 실린 API 호출은 리다이렉트 없는 api_http_get으로만 나간다."""
+    seen = []
+    monkeypatch.setattr(np_, "api_http_get", lambda url, timeout=None: seen.append(url) or (200, b'{"items": []}'))
+    monkeypatch.setattr(np_.time, "sleep", lambda s: None)
+    page_get_calls = []
+
+    def page_get(url, timeout=None):
+        page_get_calls.append(url)
+        return 200, b""
+    np_.collect_signals([issue("c1", "제목")], NOW, get=page_get, api_key=KEY, usage_path=tmp_path / "u.json")
+    assert seen and all(u.startswith(np_.YOUTUBE_API) for u in seen)
+    assert not any(u.startswith(np_.YOUTUBE_API) for u in page_get_calls)
+
+
+def test_hankyung_title_with_gt_in_attribute():
+    html = ('<em class="rank">5</em><a href="https://www.hankyung.com/article/2026113012345" '
+            'title="a>b">다섯 번째 기사</a>')
+    assert np_.parse_hankyung_ranking(html) == [(5, "https://www.hankyung.com/article/2026113012345", "다섯 번째 기사")]

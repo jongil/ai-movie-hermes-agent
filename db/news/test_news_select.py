@@ -116,7 +116,7 @@ def issue_of(*titles, outlets=("연합뉴스", "경향신문"), cluster="c_t", p
 
 
 def test_primary_field_picks_field_with_most_hits():
-    assert ns.primary_field(issue_of("국민연금 개편안…금리 영향은")) == "노후"   # 노후 2(연금·국민연금) > 경제 1
+    assert ns.primary_field(issue_of("국민연금 개편안…고령층 금리 영향은")) == "노후"   # 노후 2(국민연금·고령) > 경제 1
 
 
 def test_primary_field_breaks_ties_by_fixed_field_order():
@@ -136,7 +136,7 @@ def test_aging_infrastructure_is_not_retirement():
 
 
 def test_retirement_keywords_cover_pension_and_elderly_topics():
-    for title in ("퇴직연금 IRP 수익률 비교", "정년 연장 논의 본격화", "치매 노인 돌봄 공백", "상속세 개편 앞두고"):
+    for title in ("퇴직연금 IRP 수익률 비교", "정년 연장 논의 본격화", "치매 노인 돌봄 공백", "기초연금 인상"):
         assert ns.primary_field(issue_of(title)) == "노후", title
 
 
@@ -203,3 +203,38 @@ def test_retirement_phrases_are_not_mistaken_for_aging_infrastructure():
 def test_pension_compound_word_is_not_triple_counted():
     issue = issue_of("퇴직연금 수수료 인하")
     assert ns._field_hits(issue)["노후"] == 2            # 연금 + 퇴직 (퇴직연금을 따로 또 세지 않음)
+
+
+
+# ── Phase 4A 보강 (Phase 1 리뷰 이월) ─────────────────────────────────
+
+def test_keyword_contained_in_another_hit_is_counted_once():
+    """국민연금·기초연금은 연금과 겹친다 → 더 긴 키워드 하나로만 센다."""
+    assert ns._field_hits(issue_of("국민연금 개편"))["노후"] == 1
+    assert ns._field_hits(issue_of("기초연금 인상"))["노후"] == 1
+
+
+def test_more_aging_infrastructure_phrases_are_excluded():
+    for title in ("노후한 시설 정비", "노후된 아파트 단지", "노후 학교 리모델링", "노후 석탄발전소 폐쇄",
+                  "노후 항만 교체", "노후 공공임대 개선", "노후 도시 재생"):
+        assert ns._field_hits(issue_of(title))["노후"] == 0, title
+
+
+def test_inheritance_tax_news_is_not_retirement():
+    """'상속'은 가업상속공제·세수 기사를 노후로 끌어와 노후 키워드에서 뺐다(실측 오분류)."""
+    assert ns.primary_field(issue_of("부득이한 비거주 인정 확대…병원도 가업상속공제 대상")) != "노후"
+    assert ns.primary_field(issue_of("국세 수입 432조…상속·증여세도 늘어")) != "노후"
+
+
+def test_select_by_field_negative_per_field_returns_empty_lists():
+    arts = [a for k in range(3) for a in _two_outlet(f"c_n{k}", f"코스피 {k}차 급등")]
+    picked = ns.select_by_field(arts, NOW, covered_titles=[], sent_cluster_ids=set(), per_field=-1)
+    assert all(v == [] for v in picked.values())
+
+
+
+def test_aging_exclusion_does_not_eat_lunchbox_gas_or_school_life():
+    ex = ns.FIELD_EXCLUDES["노후"]
+    for t in ("노후 도시락 배달", "노후 도시가스 요금 부담", "노후 학교생활 대비 연금"):
+        assert "노후" in ex.sub(" ", t), t
+    assert "노후" not in ex.sub(" ", "노후 도시 재정비")
