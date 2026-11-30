@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -21,9 +22,20 @@ FIELD_KEYWORDS = {
     "경제": ("금리", "환율", "물가", "코스피", "코스닥", "증시", "주가", "경기", "수출", "관세", "가계부채", "대출"),
     "부동산": ("집값", "전세", "월세", "청약", "종부세", "재건축", "아파트", "주택", "분양", "공시가"),
     "정책": ("정부", "국회", "법안", "개정", "예산", "세금", "세제", "규제", "지원금", "정책"),
-    "노후": ("연금", "국민연금", "노후", "은퇴", "고령", "퇴직", "기초연금"),
+    "노후": ("연금", "국민연금", "노후", "은퇴", "고령", "퇴직", "기초연금",
+             "퇴직연금", "IRP", "요양", "치매", "상속", "증여", "노인", "정년", "시니어", "중장년", "실버"),
     "AI·일자리": ("AI", "인공지능", "일자리", "고용", "채용", "실업", "반도체", "임금", "노동"),
 }
+# 분야별로 키워드를 세기 전에 지우는 표현. '노후(老朽)' 시설·건물 기사가 노후(老後) 분야로 잡히던 오매칭(실측)
+FIELD_EXCLUDES = {
+    "노후": re.compile(r"노후(?:화|\s*(?:산단|산업단지|공단|건물|건축물|시설|설비|주택|아파트|빌라|주거지?|단지|청사|"
+                       r"배관|교량|도로|상하수도|하수관|차량|경유차|선박|원전|인프라|간판|계획도시|도심|공공)|로\s*(?:교체|철거|폐쇄))"),
+}
+# 분야별 선별 기준(없으면 기본값). 노후는 후보가 적어 1곳 보도·48시간까지 본다(실측 24h 1~4건)
+MIN_OUTLETS_BY_FIELD = {"노후": 1}
+HOURS_BY_FIELD = {"노후": 48}
+DEFAULT_HOURS = 24
+PER_FIELD = 5
 
 
 def _when(rec: dict) -> datetime:
@@ -73,9 +85,26 @@ def build_issues(articles: list[dict], now: str, hours: int) -> list[dict]:
     return issues
 
 
-def _keyword_hits(issue: dict) -> int:
+def _field_hits(issue: dict) -> dict[str, int]:
+    """분야별로 맞은 키워드 수(키워드 종류 기준). 분야 제외 표현은 그 분야를 셀 때만 지운다."""
     text = " ".join(issue["titles"])
-    return sum(1 for words in FIELD_KEYWORDS.values() for w in words if w in text)
+    hits = {}
+    for field, words in FIELD_KEYWORDS.items():
+        exclude = FIELD_EXCLUDES.get(field)
+        target = exclude.sub(" ", text) if exclude else text
+        hits[field] = sum(1 for w in words if w in target)
+    return hits
+
+
+def _keyword_hits(issue: dict) -> int:
+    return sum(_field_hits(issue).values())
+
+
+def primary_field(issue: dict) -> str | None:
+    """사건의 대표 분야 하나: 키워드가 가장 많이 맞은 분야, 동점이면 FIELD_KEYWORDS 순서. 없으면 None."""
+    hits = _field_hits(issue)
+    best = max(hits.values())
+    return next(f for f in FIELD_KEYWORDS if hits[f] == best) if best else None
 
 
 def score(issue: dict, now: str) -> float:
@@ -98,6 +127,28 @@ def select(articles: list[dict], now: str, covered_titles: list[str], sent_clust
                   and not _is_covered(i, covered_titles)]
     ranked = sorted(candidates, key=lambda i: score(i, now), reverse=True)[:top_n]
     return [{**i, "sources": i["sources"][:MAX_SOURCES_PER_ISSUE]} for i in ranked]
+
+
+def select_by_field(articles: list[dict], now: str, covered_titles: list[str], sent_cluster_ids: set[str],
+                    per_field: int = PER_FIELD) -> dict[str, list[dict]]:
+    """분야별 상위 per_field 이슈 {분야: [이슈...]}. 모든 분야 키를 FIELD_KEYWORDS 순서로 담고, 없으면 빈 목록.
+
+    사건은 대표 분야 하나에만 들어간다. 분야마다 최소 보도 언론사 수·시간 창이 다를 수 있다
+    (MIN_OUTLETS_BY_FIELD, HOURS_BY_FIELD). 각 이슈에는 "field"를 붙이고 sources는 최대 3곳.
+    """
+    issues_by_hours = {h: build_issues(articles, now, h)
+                       for h in {HOURS_BY_FIELD.get(f, DEFAULT_HOURS) for f in FIELD_KEYWORDS}}
+    picked: dict[str, list[dict]] = {}
+    for field in FIELD_KEYWORDS:
+        min_outlets = MIN_OUTLETS_BY_FIELD.get(field, MIN_OUTLETS)
+        candidates = [i for i in issues_by_hours[HOURS_BY_FIELD.get(field, DEFAULT_HOURS)]
+                      if len(i["outlets"]) >= min_outlets
+                      and i["cluster_id"] not in sent_cluster_ids
+                      and primary_field(i) == field
+                      and not _is_covered(i, covered_titles)]
+        ranked = sorted(candidates, key=lambda i: score(i, now), reverse=True)[:per_field]
+        picked[field] = [{**i, "field": field, "sources": i["sources"][:MAX_SOURCES_PER_ISSUE]} for i in ranked]
+    return picked
 
 
 def _jsonl(path: str | Path) -> list:

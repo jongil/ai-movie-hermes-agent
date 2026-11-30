@@ -13,6 +13,7 @@
 | `news_store.py` | `articles.jsonl` 읽기·원자적 쓰기·URL 중복 제거·보존 정리 |
 | `news_collect.py` | 수집 오케스트레이션 + CLI |
 | `news_select.py` | 다이제스트 선별: 24시간 · 보도 언론사 2곳 이상 · 점수(언론사 수×3 + 분야 키워드 + 최신성) · 기출/최근 3일 발송 제외 · 상위 5 |
+| | `select_by_field()`: 분야별 상위 5(사건마다 대표 분야 1개, 동점은 분야 순서). 노후만 보도 1곳·48시간. '노후 산단'·'노후화' 같은 노후(老朽) 표현은 노후 분야 키워드에서 뺀다. 다이제스트 연결은 개편 계획 Phase 4 |
 | `news_digest.py` | cron 진입점: 수집 → 선별 → 슬랙 게시(`hermes send`) → `digests.jsonl` 기록 |
 | `digests.jsonl` | 발송 기록(런타임 데이터, git 제외) |
 | `articles.jsonl` | 수집 결과(런타임 데이터, git 제외) |
