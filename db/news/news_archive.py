@@ -99,6 +99,8 @@ _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _V4_COMPAT = ipaddress.ip_network("::/96")
 _V4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 _SITE_LOCAL = ipaddress.ip_network("fec0::/10")
+_SIIT = ipaddress.ip_network("::ffff:0:0:0/96")
+_ISATAP_IDS = (0x00005EFE, 0x02005EFE)  # 인터페이스 ID 상위 32비트(하위 32비트가 IPv4)
 
 
 def _is_public_ip(value: str) -> bool:
@@ -106,7 +108,8 @@ def _is_public_ip(value: str) -> bool:
     ip = ipaddress.ip_address(value.split("%", 1)[0])
     if not ip.is_global or ip.is_multicast:
         return False
-    if ip.version == 6 and (ip in _V4_COMPAT or ip in _V4_MAPPED or ip in _SITE_LOCAL):
+    if ip.version == 6 and (ip in _V4_COMPAT or ip in _V4_MAPPED or ip in _SITE_LOCAL or ip in _SIIT
+                            or (int(ip) >> 32) & 0xFFFFFFFF in _ISATAP_IDS):
         return False
     if ip.version == 6:
         inner = [ip.ipv4_mapped, ip.sixtofour, ip.teredo[1] if ip.teredo else None,
@@ -164,8 +167,9 @@ _NOISE_ATTR = re.compile(r"comment|reply|댓글|related|recommend|ranking|popula
 _JUNK_LINES = {"광고", "이미지 확대", "AD"}
 _CHARSET = re.compile(rb"""charset\s*=\s*["']?([A-Za-z0-9_-]+)""")
 _TAG = re.compile(r"<[^<>]{0,500}>")          # 길이 제한(< 반복 입력에서 이차 시간 방지)
-_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
-                      "\ufeff\U000e0000-\U000e007f]")  # 제어·방향·보이지 않는 문자·태그 문자
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u034f\u061c\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+                      "\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+                      "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")  # 제어·방향·보이지 않는 문자·태그 문자
 
 
 class _Abort(Exception):
@@ -275,17 +279,25 @@ def extract_body(html: str) -> str:
     return _clean("".join(d for d, anc in parser.segments if winner in anc))
 
 
-def _child_limits() -> None:
-    """자식 프로세스가 진입하자마자 스스로 거는 자원 상한(CPU 초·주소 공간).
+def _child_limits() -> bool:
+    """자식 프로세스가 진입하자마자 스스로 거는 자원 상한(CPU 초·주소 공간). 모두 걸었으면 True.
 
-    걸지 못하면(지원 안 되는 플랫폼 등) stderr에 남기고 계속한다. 벽시계 상한은 부모 timeout이 맡는다.
+    걸지 못하면 stderr에 남긴다(부모가 경고 로그로 옮긴다). 벽시계 상한은 부모 timeout이 맡는다.
     """
+    ok = True
     for name, limit, value in (("CPU", resource.RLIMIT_CPU, ISOLATED_CPU_S),
                                ("메모리", resource.RLIMIT_AS, ISOLATED_MEM_BYTES)):
         try:
             resource.setrlimit(limit, (value, value))
         except (ValueError, OSError) as exc:
             print(f"news_archive: {name} 상한 설정 실패: {exc!r}"[:200], file=sys.stderr)
+            ok = False
+    return ok
+
+
+def _child_must_stop() -> bool:
+    """상한을 못 걸었으면 파싱하지 않는다(운영 Linux에서만 fail-closed, macOS는 RLIMIT_AS가 원래 안 걸린다)."""
+    return not _child_limits() and sys.platform.startswith("linux")
 
 
 def extract_body_isolated(html: str, timeout: float = ISOLATED_TIMEOUT_S) -> str:
@@ -300,6 +312,8 @@ def extract_body_isolated(html: str, timeout: float = ISOLATED_TIMEOUT_S) -> str
     except OSError as exc:
         log.warning("본문 추출 프로세스 실행 실패: %r", str(exc)[:200])
         return ""
+    if proc.stderr:
+        log.warning("본문 추출 자식 stderr: %r", proc.stderr.decode("utf-8", "replace")[:200])
     if proc.returncode != 0:
         log.info("본문 추출 프로세스 실패(종료 코드 %d)", proc.returncode)
         return ""
@@ -390,15 +404,26 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+def _scrub(value):
+    """외부 텍스트(문자열·중첩 dict/list)에서 제어·방향·보이지 않는 문자를 지운다(jsonl 표시 조작 방지)."""
+    if isinstance(value, str):
+        return _CONTROL.sub("", value)
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    return value
+
+
 def _record(field: str, order: int, issue: dict, body: dict, digest_id: str, now: str) -> dict:
     local = _kst(now)
     sources = [s for s in issue.get("sources") or [] if isinstance(s, dict)]
     return {
         "digest_id": digest_id, "date": local.date().isoformat(), "slot": "아침" if local.hour < 12 else "저녁",
-        "field": field, "order": order, "cluster_id": issue["cluster_id"], "title": str(issue.get("title", "")),
-        "outlets": issue.get("outlets", []),
-        "sources": [{"name": s.get("name"), "url": s.get("url")} for s in sources],
-        "popularity": issue.get("popularity"), **body, "archived_at": now,
+        "field": field, "order": order, "cluster_id": issue["cluster_id"], "title": _scrub(str(issue.get("title", ""))),
+        "outlets": _scrub(issue.get("outlets", [])),
+        "sources": [{"name": _scrub(s.get("name")), "url": s.get("url")} for s in sources],
+        "popularity": _scrub(issue.get("popularity")), **body, "archived_at": now,
         "internal_only": True, "untrusted_external_text": True,
     }
 
@@ -426,12 +451,12 @@ def _popularity_line(pop) -> str:
     return " · ".join(parts)
 
 
-_SAFE_LINK = re.compile(r"https?://[^\s()<>\[\]`]+")
+_SAFE_LINK = re.compile(r"https?://[^\s()<>\[\]`\\]+")
 
 
 def _md_inline(text) -> str:
     """제목·이름 등 한 줄 외부 텍스트: 줄바꿈 제거, 마크다운·HTML 특수문자 이스케이프."""
-    flat = re.sub(r"\s+", " ", _CONTROL.sub("", str(text or ""))).strip()
+    flat = _CONTROL.sub("", re.sub(r"\s+", " ", str(text or ""))).strip()
     return re.sub(r"([\\`*_\[\]<>#|])", r"\\\1", flat)
 
 
@@ -527,6 +552,7 @@ def archive(picked: dict[str, list[dict]], digest_id: str, now: str, get: HttpGe
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--extract"]:
-    # extract_body_isolated의 자식 프로세스: 상한부터 걸고, stdin HTML → stdout 본문
-    _child_limits()
+    # extract_body_isolated의 자식 프로세스: 상한부터 걸고(못 걸면 Linux에서는 중단), stdin HTML → stdout 본문
+    if _child_must_stop():
+        sys.exit(3)
     sys.stdout.buffer.write(extract_body(sys.stdin.buffer.read().decode("utf-8", "replace")).encode("utf-8", "replace"))

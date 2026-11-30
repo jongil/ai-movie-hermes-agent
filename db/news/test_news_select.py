@@ -230,3 +230,11 @@ def test_select_by_field_negative_per_field_returns_empty_lists():
     arts = [a for k in range(3) for a in _two_outlet(f"c_n{k}", f"코스피 {k}차 급등")]
     picked = ns.select_by_field(arts, NOW, covered_titles=[], sent_cluster_ids=set(), per_field=-1)
     assert all(v == [] for v in picked.values())
+
+
+
+def test_aging_exclusion_does_not_eat_lunchbox_gas_or_school_life():
+    ex = ns.FIELD_EXCLUDES["노후"]
+    for t in ("노후 도시락 배달", "노후 도시가스 요금 부담", "노후 학교생활 대비 연금"):
+        assert "노후" in ex.sub(" ", t), t
+    assert "노후" not in ex.sub(" ", "노후 도시 재정비")

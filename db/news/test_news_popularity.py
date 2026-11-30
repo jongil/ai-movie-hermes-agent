@@ -181,7 +181,7 @@ def test_collect_signals_skips_youtube_when_quota_exhausted(tmp_path):
         if "hankyung" in url:
             return 503, b""
         return get(url, timeout)
-    sig = np_.collect_signals([issue("c1", "제목")], NOW, get=get_all, api_key=KEY, usage_path=usage)
+    sig = np_.collect_signals([issue("c1", "제목")], NOW, get=get_all, api_key=KEY, usage_path=usage, api_get=get_all)
     assert sig == {"ranking": {}, "youtube": {}}
     assert not any("googleapis" in c for c in calls)
 
@@ -190,7 +190,7 @@ def test_collect_signals_never_raises_and_never_logs_key(tmp_path, caplog):
     def boom(url, timeout):
         raise OSError(f"연결 실패 {url}")
     with caplog.at_level(logging.WARNING):
-        sig = np_.collect_signals([issue("c1", "제목")], NOW, get=boom, api_key=KEY, usage_path=tmp_path / "u.json")
+        sig = np_.collect_signals([issue("c1", "제목")], NOW, get=boom, api_key=KEY, usage_path=tmp_path / "u.json", api_get=boom)
     assert sig == {"ranking": {}, "youtube": {}}
     assert KEY not in caplog.text
 
@@ -280,3 +280,26 @@ def test_one_bad_issue_does_not_drop_all_signals(tmp_path):
     good, bad = issue("c2", "코스피 6% 급등 마감"), {"cluster_id": "c_bad", "titles": [], "outlets": [], "sources": []}
     sig = np_.collect_signals([bad, good], NOW, get=get, api_key=None, usage_path=tmp_path / "u.json")
     assert sig["ranking"] == {"c2": 2}
+
+
+# ── Phase 4A 리뷰 반영 ─────────────────────────────────────────────────
+
+def test_injected_get_is_never_used_for_youtube_api(tmp_path, monkeypatch):
+    """한경용 get을 넘겨도 키가 실린 API 호출은 리다이렉트 없는 api_http_get으로만 나간다."""
+    seen = []
+    monkeypatch.setattr(np_, "api_http_get", lambda url, timeout=None: seen.append(url) or (200, b'{"items": []}'))
+    monkeypatch.setattr(np_.time, "sleep", lambda s: None)
+    page_get_calls = []
+
+    def page_get(url, timeout=None):
+        page_get_calls.append(url)
+        return 200, b""
+    np_.collect_signals([issue("c1", "제목")], NOW, get=page_get, api_key=KEY, usage_path=tmp_path / "u.json")
+    assert seen and all(u.startswith(np_.YOUTUBE_API) for u in seen)
+    assert not any(u.startswith(np_.YOUTUBE_API) for u in page_get_calls)
+
+
+def test_hankyung_title_with_gt_in_attribute():
+    html = ('<em class="rank">5</em><a href="https://www.hankyung.com/article/2026113012345" '
+            'title="a>b">다섯 번째 기사</a>')
+    assert np_.parse_hankyung_ranking(html) == [(5, "https://www.hankyung.com/article/2026113012345", "다섯 번째 기사")]

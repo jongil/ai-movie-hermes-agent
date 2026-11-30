@@ -242,6 +242,7 @@ _RANK_MARK = '<em class="rank'
 _RANK_NUM = re.compile(r'[^>]{0,200}>\s*(\d{1,3})\s*</em>')
 _ARTICLE_HREF = re.compile(r'href="(https://www\.hankyung\.com/article/[0-9A-Za-z]{1,40})(?:[?#][^"]{0,500})?"')
 _INNER_TAG = re.compile(r"<[^<>]{0,300}>")
+_OPEN_TAG_END = re.compile(r"""(?:[^>"']|"[^"]{0,500}"|'[^']{0,500}'){0,2000}>""")  # 따옴표 안의 >는 건너뛴다
 RANK_CHUNK = 3000             # 순위 표시 하나 뒤에서 기사 링크를 찾는 범위(다음 순위 항목을 넘지 않는다)
 
 
@@ -258,10 +259,11 @@ def parse_hankyung_ranking(html: str) -> list[tuple[int, str, str]]:
         if not num or not href:
             continue
         rest = chunk[href.end():]
-        open_end, close = rest.find(">"), rest.find("</a>")
-        if open_end < 0 or close < open_end:
+        tag_end = _OPEN_TAG_END.match(rest)
+        close = rest.find("</a>", tag_end.end()) if tag_end else -1
+        if close < 0:
             continue
-        title = re.sub(r"\s+", " ", _INNER_TAG.sub(" ", rest[open_end + 1:close])).strip()
+        title = re.sub(r"\s+", " ", _INNER_TAG.sub(" ", rest[tag_end.end():close])).strip()
         url = href.group(1)
         if title and url not in seen:
             seen.add(url)
@@ -353,11 +355,11 @@ def collect_signals(issues: list[dict], now: str, get: HttpGet | None = None, ap
                     usage_path: str | Path = USAGE_PATH, api_get: HttpGet | None = None) -> dict:
     """{"ranking": {cluster_id: 순위}, "youtube": {cluster_id: 신호}}. 단계·사건 단위 실패는 격리, 절대 예외를 내지 않는다.
 
-    get은 한경 랭킹(robots 포함), api_get은 YouTube API(리다이렉트 없음). get만 주면(테스트) 둘 다 get을 쓴다.
+    get은 한경 랭킹(robots 포함), api_get은 YouTube API. 키가 실린 요청이 리다이렉트·프록시를 타지 않도록
+    api_get은 get과 절대 섞지 않는다(주입하지 않으면 항상 api_http_get).
     """
-    injected = get is not None
     get = get or throttled(http_get, time.sleep, time.monotonic)
-    api_get = api_get or (get if injected else throttled(api_http_get, time.sleep, time.monotonic))
+    api_get = api_get or throttled(api_http_get, time.sleep, time.monotonic)
     signals: dict = {"ranking": {}, "youtube": {}}
     try:
         ranking = fetch_hankyung_ranking(get)

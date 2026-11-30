@@ -396,3 +396,55 @@ def test_skip_path_reports_markdown_failure(tmp_path, monkeypatch):
 
 def test_missing_comment_count_renders_as_zero():
     assert na._popularity_line({"youtube": {"views": 10, "comments": None}}) == "유튜브 조회 10·댓글 0"
+
+
+# ── Phase 4A 리뷰 반영 ─────────────────────────────────────────────────
+
+def test_child_stderr_is_logged_by_parent(monkeypatch, caplog):
+    import logging
+    import subprocess as _sp
+    monkeypatch.setattr(na.subprocess, "run",
+                        lambda cmd, **kw: _sp.CompletedProcess(cmd, 0, b"ok", "메모리 상한 설정 실패".encode()))
+    with caplog.at_level(logging.WARNING, logger=na.log.name):
+        assert na.extract_body_isolated("<p>x</p>") == "ok"
+    assert "상한 설정 실패" in caplog.text
+
+
+def test_child_limits_return_false_on_failure(monkeypatch):
+    monkeypatch.setattr(na.resource, "setrlimit", lambda *a: (_ for _ in ()).throw(OSError("no")))
+    assert na._child_limits() is False
+
+
+def test_child_refuses_to_parse_without_limits_on_linux(monkeypatch):
+    monkeypatch.setattr(na, "_child_limits", lambda: False)
+    monkeypatch.setattr(na.sys, "platform", "linux")
+    assert na._child_must_stop() is True
+    monkeypatch.setattr(na.sys, "platform", "darwin")
+    assert na._child_must_stop() is False
+
+
+def test_siit_and_isatap_embedded_ipv4_are_refused():
+    for addr in ("::ffff:0:7f00:1", "2001:db8::200:5efe:7f00:1", "2606:4700::5efe:a00:1"):
+        assert not na._is_public_ip(addr), addr
+
+
+def test_more_invisible_chars_removed_and_jsonl_titles_scrubbed(tmp_path):
+    for ch in ("\u00ad", "\u034f", "\u180b", "\u206a", "\u3164", "\ufe0f", "\ufff9", "\U000e0100"):
+        assert na._clean("a" + ch + "b") == "ab", repr(ch)
+    get, _ = make_get({})
+    it = snippet_issue("c1", "x")
+    it["title"] = "제\u202e목"
+    it["sources"][0]["name"] = "언\u2066론"
+    it["popularity"] = {"youtube": {"views": 1, "comments": 1, "videos": [{"title": "영\u200f상"}]}}
+    na.archive({"경제": [it]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    row = json.loads((tmp_path / "2026" / "2026-11-30.jsonl").read_text(encoding="utf-8"))
+    assert row["title"] == "제목" and row["sources"][0]["name"] == "언론"
+    assert row["popularity"]["youtube"]["videos"][0]["title"] == "영상"
+
+
+def test_md_inline_turns_cr_into_space():
+    assert na._md_inline("a\rb\x0bc") == "a b c"
+
+
+def test_link_ending_in_backslash_is_not_linked():
+    assert "링크 생략" in na._md_link("x", "https://www.yna.co.kr/a\\")
