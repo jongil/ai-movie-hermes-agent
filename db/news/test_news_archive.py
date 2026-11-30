@@ -327,3 +327,72 @@ def test_busy_lock_is_not_reported_as_done(tmp_path):
         fcntl.flock(held, fcntl.LOCK_EX)
         res = na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
     assert res["busy"] is True and res["skipped"] is False and res["added"] == 0
+
+
+# ── Phase 4A 보강 ──────────────────────────────────────────────────────
+
+def test_isolated_memory_cap_is_512mb():
+    assert na.ISOLATED_MEM_BYTES == 512 * 1024 * 1024
+
+
+def test_isolated_child_sets_limits_itself_and_gets_minimal_env(monkeypatch):
+    """preexec_fn(스레드와 함께 쓰면 교착 위험) 대신 자식이 진입부에서 상한을 건다. 부모 환경 변수는 넘기지 않는다."""
+    import subprocess as _sp
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw, cmd=cmd)
+        return _sp.CompletedProcess(cmd, 0, b"ok", b"")
+
+    monkeypatch.setenv("YOUTUBE_API_KEY", "secret-value")
+    monkeypatch.setattr(na.subprocess, "run", fake_run)
+    assert na.extract_body_isolated("<p>x</p>") == "ok"
+    assert "preexec_fn" not in seen
+    assert "YOUTUBE_API_KEY" not in seen["env"] and set(seen["env"]) <= {"PATH", "LC_ALL"}
+
+
+def test_child_limits_report_failure(monkeypatch, capsys):
+    def boom(*a):
+        raise ValueError("no")
+    monkeypatch.setattr(na.resource, "setrlimit", boom)
+    na._child_limits()
+    assert "상한" in capsys.readouterr().err
+
+
+def test_isolated_child_is_actually_memory_limited():
+    """자식 안에서 상한보다 큰 할당은 실패해야 한다(Linux만 RLIMIT_AS가 듣는다)."""
+    import sys as _s
+    import pytest
+    if not _s.platform.startswith("linux"):
+        pytest.skip("RLIMIT_AS는 Linux에서만 확인")
+    import subprocess as _sp
+    code = ("import sys; sys.path.insert(0, %r); import news_archive as na; na._child_limits(); "
+            "b = bytearray(700 * 1024 * 1024)") % str(na.HERE)
+    proc = _sp.run([_s.executable, "-I", "-c", code], capture_output=True, timeout=30)
+    assert proc.returncode != 0 and b"MemoryError" in proc.stderr
+
+
+def test_more_non_public_ranges_are_refused():
+    for addr in ("224.0.0.251", "ff02::1", "ff0e::1", "::8.8.8.8", "::ffff:8.8.8.8", "fec0::1"):
+        assert not na._is_public_ip(addr), addr
+    assert na._is_public_ip("8.8.8.8") and na._is_public_ip("2001:4860:4860::8888")
+
+
+def test_invisible_and_tag_chars_are_removed_from_body_and_titles():
+    bad = "a؜b⁠c⁤d﻿e\U000e0041f"
+    assert na._clean(bad) == "abcdef"
+    assert na._md_inline(bad) == "abcdef"
+    assert na._md_inline("x‮y") == "xy"
+
+
+def test_skip_path_reports_markdown_failure(tmp_path, monkeypatch):
+    get, _ = make_get({})
+    na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    (tmp_path / "2026" / "2026-11-30.md").unlink()
+    monkeypatch.setattr(na, "render_markdown", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    res = na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    assert res["skipped"] is True and res.get("md_error") is True
+
+
+def test_missing_comment_count_renders_as_zero():
+    assert na._popularity_line({"youtube": {"views": 10, "comments": None}}) == "유튜브 조회 10·댓글 0"

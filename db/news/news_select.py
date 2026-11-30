@@ -23,14 +23,16 @@ FIELD_KEYWORDS = {
     "부동산": ("집값", "전세", "월세", "청약", "종부세", "재건축", "아파트", "주택", "분양", "공시가"),
     "정책": ("정부", "국회", "법안", "개정", "예산", "세금", "세제", "규제", "지원금", "정책"),
     "노후": ("연금", "국민연금", "노후", "은퇴", "고령", "퇴직", "기초연금",
-             "IRP", "요양", "치매", "상속", "증여", "노인", "정년", "시니어", "중장년", "실버"),
+             "IRP", "요양", "치매", "노인", "정년", "시니어", "중장년", "실버"),
+    # '상속'·'증여'는 가업상속공제·세수 기사를 노후로 끌어와 뺐다(2026-11-30 실측)
     "AI·일자리": ("AI", "인공지능", "일자리", "고용", "채용", "실업", "반도체", "임금", "노동"),
 }
 # 분야별로 키워드를 세기 전에 지우는 표현. '노후(老朽)' 시설·건물 기사가 노후(老後) 분야로 잡히던 오매칭(실측)
 FIELD_EXCLUDES = {
     # 주택연금·건물주·공공 일자리·주거복지 같은 노후(老後) 표현은 남기려고 모호한 낱말은 뒤를 막거나 뺐다(리뷰 지적)
-    "노후": re.compile(r"노후(?:화|\s*(?:산단|산업단지|공단|건물(?!주)|건축물|시설|설비|주택(?!연금)|아파트|빌라|단지|청사|"
-                       r"배관|교량|도로|상하수도|하수관|차량|경유차|선박|원전|인프라|간판|계획도시|도심)|로\s*(?:교체|철거|폐쇄))"),
+    "노후": re.compile(r"노후(?:화|된|한|\s*(?:산단|산업단지|공단|건물(?!주)|건축물|시설|설비|주택(?!연금)|아파트|빌라|단지|청사|"
+                       r"학교|발전소|석탄발전소|항만|공공임대|도시|배관|교량|도로|상하수도|하수관|차량|경유차|선박|원전|"
+                       r"인프라|간판|계획도시|도심)|로\s*(?:교체|철거|폐쇄))"),
 }
 # 분야별 선별 기준(없으면 기본값). 노후는 후보가 적어 1곳 보도·48시간까지 본다(실측 24h 1~4건)
 MIN_OUTLETS_BY_FIELD = {"노후": 1}
@@ -87,13 +89,17 @@ def build_issues(articles: list[dict], now: str, hours: int) -> list[dict]:
 
 
 def _field_hits(issue: dict) -> dict[str, int]:
-    """분야별로 맞은 키워드 수(키워드 종류 기준). 분야 제외 표현은 그 분야를 셀 때만 지운다."""
+    """분야별로 맞은 키워드 수(키워드 종류 기준). 분야 제외 표현은 그 분야를 셀 때만 지운다.
+
+    다른 맞은 키워드에 포함되는 키워드는 세지 않는다(국민연금이 맞으면 연금은 따로 세지 않음).
+    """
     text = " ".join(issue["titles"])
     hits = {}
     for field, words in FIELD_KEYWORDS.items():
         exclude = FIELD_EXCLUDES.get(field)
         target = exclude.sub(" ", text) if exclude else text
-        hits[field] = sum(1 for w in words if w in target)
+        matched = [w for w in words if w in target]
+        hits[field] = sum(1 for w in matched if not any(w != o and w in o for o in matched))
     return hits
 
 
@@ -134,7 +140,8 @@ def select_by_field(articles: list[dict], now: str, covered_titles: list[str], s
                     per_field: int = PER_FIELD) -> dict[str, list[dict]]:
     """분야별 상위 per_field 이슈 {분야: [이슈...]}. 모든 분야 키를 FIELD_KEYWORDS 순서로 담고, 없으면 빈 목록.
 
-    사건은 대표 분야 하나에만 들어간다. 분야마다 최소 보도 언론사 수·시간 창이 다를 수 있다
+    사건은 대표 분야 하나에만 들어간다. 대표 분야는 가장 넓은 창(48h)의 제목 전체로 정하므로, 최근 기사가 경제여도
+    48시간 안 옛 기사 제목 때문에 노후로 분류될 수 있다(중복 방지를 위한 의도된 동작). 분야마다 최소 보도 언론사 수·시간 창이 다를 수 있다
     (MIN_OUTLETS_BY_FIELD, HOURS_BY_FIELD). 각 이슈에는 "field"를 붙이고 sources는 최대 3곳.
     """
     windows = {HOURS_BY_FIELD.get(f, DEFAULT_HOURS) for f in FIELD_KEYWORDS}
@@ -150,7 +157,7 @@ def select_by_field(articles: list[dict], now: str, covered_titles: list[str], s
                       and i["cluster_id"] not in sent_cluster_ids
                       and field_of.get(i["cluster_id"]) == field
                       and not _is_covered(i, covered_titles)]
-        ranked = sorted(candidates, key=lambda i: score(i, now), reverse=True)[:per_field]
+        ranked = sorted(candidates, key=lambda i: score(i, now), reverse=True)[:max(per_field, 0)]
         picked[field] = [{**i, "field": field, "sources": i["sources"][:MAX_SOURCES_PER_ISSUE]} for i in ranked]
     return picked
 

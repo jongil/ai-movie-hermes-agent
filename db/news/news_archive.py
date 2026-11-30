@@ -52,7 +52,8 @@ MAX_TAGS = 100_000
 PARSE_BUDGET_S = 5.0
 ISOLATED_TIMEOUT_S = 8.0      # 별도 프로세스 벽시계 상한
 ISOLATED_CPU_S = 6            # 별도 프로세스 CPU 상한(초)
-ISOLATED_MEM_BYTES = 1 << 30  # 별도 프로세스 주소 공간 상한(1GB)
+ISOLATED_MEM_BYTES = 512 * 1024 * 1024  # 별도 프로세스 주소 공간 상한(512MB)
+ISOLATED_ENV = {"PATH": os.defpath, "LC_ALL": "C.UTF-8"}  # 자식에게 넘기는 환경(비밀 변수 없음)
 ALLOWED_PORTS = (None, 80, 443)
 # sources.json 언론사의 기사 도메인(rss.donga.com 피드의 기사는 www.donga.com)
 ALLOWED_ARTICLE_DOMAINS = ("yna.co.kr", "donga.com", "chosun.com", "khan.co.kr", "hani.co.kr",
@@ -95,12 +96,17 @@ def _assert_public(url: str) -> None:
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_V4_COMPAT = ipaddress.ip_network("::/96")
+_V4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+_SITE_LOCAL = ipaddress.ip_network("fec0::/10")
 
 
 def _is_public_ip(value: str) -> bool:
     """공인 IP인가. IPv6 안에 IPv4를 담는 대역(mapped·6to4·Teredo·NAT64)은 담긴 IPv4까지 확인한다."""
     ip = ipaddress.ip_address(value.split("%", 1)[0])
-    if not ip.is_global:
+    if not ip.is_global or ip.is_multicast:
+        return False
+    if ip.version == 6 and (ip in _V4_COMPAT or ip in _V4_MAPPED or ip in _SITE_LOCAL):
         return False
     if ip.version == 6:
         inner = [ip.ipv4_mapped, ip.sixtofour, ip.teredo[1] if ip.teredo else None,
@@ -158,7 +164,8 @@ _NOISE_ATTR = re.compile(r"comment|reply|댓글|related|recommend|ranking|popula
 _JUNK_LINES = {"광고", "이미지 확대", "AD"}
 _CHARSET = re.compile(rb"""charset\s*=\s*["']?([A-Za-z0-9_-]+)""")
 _TAG = re.compile(r"<[^<>]{0,500}>")          # 길이 제한(< 반복 입력에서 이차 시간 방지)
-_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
+                      "\ufeff\U000e0000-\U000e007f]")  # 제어·방향·보이지 않는 문자·태그 문자
 
 
 class _Abort(Exception):
@@ -269,12 +276,16 @@ def extract_body(html: str) -> str:
 
 
 def _child_limits() -> None:
-    """별도 프로세스 자원 상한(CPU 초·주소 공간). 지원 안 되는 플랫폼에서는 건너뛴다."""
-    for limit, value in ((resource.RLIMIT_CPU, ISOLATED_CPU_S), (resource.RLIMIT_AS, ISOLATED_MEM_BYTES)):
+    """자식 프로세스가 진입하자마자 스스로 거는 자원 상한(CPU 초·주소 공간).
+
+    걸지 못하면(지원 안 되는 플랫폼 등) stderr에 남기고 계속한다. 벽시계 상한은 부모 timeout이 맡는다.
+    """
+    for name, limit, value in (("CPU", resource.RLIMIT_CPU, ISOLATED_CPU_S),
+                               ("메모리", resource.RLIMIT_AS, ISOLATED_MEM_BYTES)):
         try:
             resource.setrlimit(limit, (value, value))
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError) as exc:
+            print(f"news_archive: {name} 상한 설정 실패: {exc!r}"[:200], file=sys.stderr)
 
 
 def extract_body_isolated(html: str, timeout: float = ISOLATED_TIMEOUT_S) -> str:
@@ -282,7 +293,7 @@ def extract_body_isolated(html: str, timeout: float = ISOLATED_TIMEOUT_S) -> str
     try:
         proc = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "--extract"],
                               input=html.encode("utf-8", "replace"), capture_output=True, timeout=timeout,
-                              preexec_fn=_child_limits, check=False)
+                              env=dict(ISOLATED_ENV), check=False)
     except subprocess.TimeoutExpired:
         log.info("본문 추출 시간 초과(%.0f초)로 포기", timeout)
         return ""
@@ -398,7 +409,9 @@ def _count(value) -> str:
         return _md_inline(value)
     if isinstance(value, int):
         return f"{value:,}"
-    return _md_inline(value if value is not None else 0)
+    if value is None:
+        return "0"
+    return _md_inline(value)
 
 
 def _popularity_line(pop) -> str:
@@ -418,7 +431,7 @@ _SAFE_LINK = re.compile(r"https?://[^\s()<>\[\]`]+")
 
 def _md_inline(text) -> str:
     """제목·이름 등 한 줄 외부 텍스트: 줄바꿈 제거, 마크다운·HTML 특수문자 이스케이프."""
-    flat = re.sub(r"\s+", " ", str(text or "")).strip()
+    flat = re.sub(r"\s+", " ", _CONTROL.sub("", str(text or ""))).strip()
     return re.sub(r"([\\`*_\[\]<>#|])", r"\\\1", flat)
 
 
@@ -461,9 +474,8 @@ def _archive_locked(picked: dict, digest_id: str, now: str, get: HttpGet, jsonl:
     day = _kst(now).date().isoformat()
     raw, rows = _read_lines(jsonl)
     if any(r.get("digest_id") == digest_id for r in rows):
-        if not md.exists():
-            _write_markdown(md, day, rows)
-        return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": True}
+        md_ok = md.exists() or _write_markdown(md, day, rows)
+        return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": True, **({} if md_ok else {"md_error": True})}
     robots = RobotsCache(get)
     new = []
     for field, issues in picked.items():
@@ -515,5 +527,6 @@ def archive(picked: dict[str, list[dict]], digest_id: str, now: str, get: HttpGe
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--extract"]:
-    # extract_body_isolated의 자식 프로세스: stdin HTML → stdout 본문
+    # extract_body_isolated의 자식 프로세스: 상한부터 걸고, stdin HTML → stdout 본문
+    _child_limits()
     sys.stdout.buffer.write(extract_body(sys.stdin.buffer.read().decode("utf-8", "replace")).encode("utf-8", "replace"))

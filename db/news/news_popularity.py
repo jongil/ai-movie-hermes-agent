@@ -18,15 +18,17 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlencode
+from urllib.parse import quote, quote_plus, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from news_cluster import similarity  # noqa: E402
-from news_collect import RobotsCache, http_get, throttled  # noqa: E402
+from news_collect import READ_DEADLINE_S, USER_AGENT, RobotsCache, _read_body, http_get, throttled  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +68,8 @@ ENGAGEMENT_FULL = 1_000_000   # 조회+댓글×10 이 값이면 유튜브 점수
 COMMENT_WEIGHT = 10
 
 HttpGet = Callable[[str, float], tuple[int, bytes]]
+MAX_RANKING_BYTES = 2_000_000     # 한경 랭킹 응답 상한(정상 약 200KB)
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 
 
 # ── 키 ────────────────────────────────────────────────────────────────
@@ -85,7 +89,17 @@ def load_api_key(env: dict | None = None, env_file: str | Path = ENV_FILE) -> st
 
 
 def redact(message: str, key: str | None) -> str:
-    return message.replace(key, "***") if key else message
+    """키 원문과 URL 인코딩된 형태를 모두 가린다."""
+    if not key:
+        return message
+    for form in {key, quote(key, safe=""), quote_plus(key)}:
+        message = message.replace(form, "***")
+    return message
+
+
+def _nonneg(value) -> int:
+    """API 숫자 문자열 → 0 이상의 정수. 숫자가 아니면 ValueError."""
+    return max(0, int(value))
 
 
 # ── 할당량 ─────────────────────────────────────────────────────────────
@@ -104,10 +118,13 @@ class UsageLedger:
         self.units = self._load()
 
     def _load(self) -> int:
+        if not self.path.exists():
+            return 0
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return int(data["units"]) if data.get("date") == self.today else 0
+            return _nonneg(data["units"]) if data.get("date") == self.today else 0
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            log.warning("유튜브 사용량 파일 손상: 0부터 다시 센다(%s)", self.path.name)
             return 0
 
     def try_spend(self, units: int) -> bool:
@@ -119,6 +136,31 @@ class UsageLedger:
 
 
 # ── 유튜브 ─────────────────────────────────────────────────────────────
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """키가 쿼리스트링에 든 요청은 리다이렉트를 따라가지 않는다(키가 다른 호스트로 실려 가지 않게)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError("YouTube API 리다이렉트 거부")
+
+
+_API_OPENER = urllib.request.OpenerDirector()
+for _h in (urllib.request.HTTPSHandler(), _NoRedirect(), urllib.request.HTTPErrorProcessor(),
+           urllib.request.HTTPDefaultErrorHandler()):
+    _API_OPENER.add_handler(_h)
+
+
+def api_http_get(url: str, timeout: float) -> tuple[int, bytes]:
+    """YouTube API 전용 GET: https만, 리다이렉트 없음, 응답 크기·읽기 시간 상한."""
+    if not url.startswith(YOUTUBE_API):
+        raise urllib.error.URLError("YouTube API 주소가 아님")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with _API_OPENER.open(req, timeout=timeout) as resp:
+            return resp.status, _read_body(resp, time.monotonic() + READ_DEADLINE_S)
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+
 
 def _api_json(get: HttpGet, key: str, endpoint: str, params: dict) -> dict:
     status, body = get(YOUTUBE_API + endpoint + "?" + urlencode({**params, "key": key}), TIMEOUT_S)
@@ -147,7 +189,8 @@ def fetch_channel_videos(get: HttpGet, key: str, channels: dict[str, str], now: 
                 page = _api_json(get, key, "playlistItems", {**params, **({"pageToken": token} if token else {})})
                 items = page.get("items", [])
                 videos += [{"channel": name, "id": it["snippet"]["resourceId"]["videoId"], "title": it["snippet"]["title"]}
-                           for it in items if _published(it) >= cutoff]
+                           for it in items if _published(it) >= cutoff
+                           and _VIDEO_ID.fullmatch(str(it["snippet"]["resourceId"]["videoId"]))]
                 token = page.get("nextPageToken")
                 if not token or not items or _published(items[-1]) < cutoff:
                     break
@@ -164,8 +207,14 @@ def fetch_video_stats(get: HttpGet, key: str, ids: list[str], ledger: UsageLedge
             log.warning("유튜브 하루 사용량 한도(%d) 도달: 통계 일부 건너뜀", ledger.cap)
             break
         for v in _api_json(get, key, "videos", {"part": "statistics", "id": ",".join(ids[k:k + 50])}).get("items", []):
-            st = v.get("statistics", {})
-            stats[v["id"]] = {"views": int(st.get("viewCount", 0)), "comments": int(st.get("commentCount", 0))}
+            try:                                   # 항목 하나가 깨져도 나머지 통계는 쓴다
+                vid = v["id"]
+                if not _VIDEO_ID.fullmatch(str(vid)):
+                    continue
+                st = v.get("statistics") or {}
+                stats[vid] = {"views": _nonneg(st.get("viewCount", 0)), "comments": _nonneg(st.get("commentCount", 0))}
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
     return stats
 
 
@@ -183,24 +232,40 @@ def youtube_signal(issue: dict, videos: list[dict], stats: dict[str, dict]) -> d
         return None
     rows = [{**v, "url": f"https://www.youtube.com/watch?v={v['id']}", **stats.get(v["id"], {"views": 0, "comments": 0})}
             for v in matched]
+    rows = [{**r, "views": max(0, int(r["views"])), "comments": max(0, int(r["comments"]))} for r in rows]
     return {"views": sum(r["views"] for r in rows), "comments": sum(r["comments"] for r in rows), "videos": rows}
 
 
 # ── 한경 랭킹 ──────────────────────────────────────────────────────────
 
-_RANK_ITEM = re.compile(r'<em class="rank[^"]*">\s*(\d+)\s*</em>.*?<a href="(https://www\.hankyung\.com/article/[0-9a-z]+)"[^>]*>'
-                        r"\s*([^<]+?)\s*</a>", re.S)
+_RANK_MARK = '<em class="rank'
+_RANK_NUM = re.compile(r'[^>]{0,200}>\s*(\d{1,3})\s*</em>')
+_ARTICLE_HREF = re.compile(r'href="(https://www\.hankyung\.com/article/[0-9A-Za-z]{1,40})(?:[?#][^"]{0,500})?"')
+_INNER_TAG = re.compile(r"<[^<>]{0,300}>")
+RANK_CHUNK = 3000             # 순위 표시 하나 뒤에서 기사 링크를 찾는 범위(다음 순위 항목을 넘지 않는다)
 
 
 def parse_hankyung_ranking(html: str) -> list[tuple[int, str, str]]:
-    """[(순위, 기사 URL, 제목)] — 같은 URL은 처음 나온 것만."""
+    """[(순위, 기사 URL, 제목)] — 같은 URL은 처음 나온 것만. 쿼리·프래그먼트는 뗀다.
+
+    순위 표시(`<em class="rank`)마다 문서를 잘라 그 조각 안에서만 링크를 찾는다(선형 시간, 순위가 다음 기사로 밀리지 않음).
+    """
     seen: set[str] = set()
     out = []
-    for m in _RANK_ITEM.finditer(html):
-        url = m.group(2)
-        if url not in seen:
+    for chunk in html[:MAX_RANKING_BYTES].split(_RANK_MARK)[1:]:
+        chunk = chunk[:RANK_CHUNK]
+        num, href = _RANK_NUM.match(chunk), _ARTICLE_HREF.search(chunk)
+        if not num or not href:
+            continue
+        rest = chunk[href.end():]
+        open_end, close = rest.find(">"), rest.find("</a>")
+        if open_end < 0 or close < open_end:
+            continue
+        title = re.sub(r"\s+", " ", _INNER_TAG.sub(" ", rest[open_end + 1:close])).strip()
+        url = href.group(1)
+        if title and url not in seen:
             seen.add(url)
-            out.append((int(m.group(1)), url, m.group(3)))
+            out.append((int(num.group(1)), url, title))
     return out
 
 
@@ -220,7 +285,10 @@ def fetch_hankyung_ranking(get: HttpGet) -> list[tuple[int, str, str]]:
     status, body = get(HANKYUNG_RANKING_URL, TIMEOUT_S)
     if status != 200:
         raise RuntimeError(f"한경 랭킹 HTTP {status}")
-    return parse_hankyung_ranking(body.decode("utf-8", "replace"))
+    ranking = parse_hankyung_ranking(body[:MAX_RANKING_BYTES].decode("utf-8", "replace"))
+    if not ranking:
+        log.warning("한경 랭킹 파싱 0건: 페이지 구조가 바뀌었는지 확인 필요")
+    return ranking
 
 
 # ── 점수 ──────────────────────────────────────────────────────────────
@@ -231,7 +299,10 @@ def popularity_score(issue: dict, rank: int | None, youtube: dict | None) -> flo
     if rank:
         score += WEIGHTS["rank"] / rank
     if youtube:
-        engagement = youtube["views"] + COMMENT_WEIGHT * youtube["comments"]
+        try:
+            engagement = _nonneg(youtube.get("views", 0)) + COMMENT_WEIGHT * _nonneg(youtube.get("comments", 0))
+        except (TypeError, ValueError):
+            engagement = 0
         score += WEIGHTS["youtube"] * min(1.0, math.log10(engagement + 1) / math.log10(ENGAGEMENT_FULL))
     return score
 
@@ -259,24 +330,44 @@ def apply_popularity(picked: dict[str, list[dict]], signals: dict, per_field: in
 
 def _youtube_signals(issues: list[dict], now: str, get: HttpGet, key: str, ledger: UsageLedger) -> dict:
     videos = fetch_channel_videos(get, key, YOUTUBE_CHANNELS, now, ledger)
-    ids = sorted({v["id"] for i in issues for v in _matching_videos(i, videos)})
+    matched = {}
+    for i in issues:                           # 사건 하나가 깨져도 나머지는 계속
+        try:
+            matched[i["cluster_id"]] = _matching_videos(i, videos)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("유튜브 매칭 건너뜀: %r", str(exc)[:200])
+    ids = sorted({v["id"] for vs in matched.values() for v in vs})
     stats = fetch_video_stats(get, key, ids, ledger) if ids else {}
     signals = {}
     for i in issues:
-        sig = youtube_signal(i, videos, stats)
+        try:
+            sig = youtube_signal(i, videos, stats)
+        except Exception:  # noqa: BLE001
+            continue
         if sig:
             signals[i["cluster_id"]] = sig
     return signals
 
 
 def collect_signals(issues: list[dict], now: str, get: HttpGet | None = None, api_key: str | None = None,
-                    usage_path: str | Path = USAGE_PATH) -> dict:
-    """{"ranking": {cluster_id: 순위}, "youtube": {cluster_id: 신호}}. 단계별 실패는 빈 신호로 격리, 절대 예외를 내지 않는다."""
+                    usage_path: str | Path = USAGE_PATH, api_get: HttpGet | None = None) -> dict:
+    """{"ranking": {cluster_id: 순위}, "youtube": {cluster_id: 신호}}. 단계·사건 단위 실패는 격리, 절대 예외를 내지 않는다.
+
+    get은 한경 랭킹(robots 포함), api_get은 YouTube API(리다이렉트 없음). get만 주면(테스트) 둘 다 get을 쓴다.
+    """
+    injected = get is not None
     get = get or throttled(http_get, time.sleep, time.monotonic)
+    api_get = api_get or (get if injected else throttled(api_http_get, time.sleep, time.monotonic))
     signals: dict = {"ranking": {}, "youtube": {}}
     try:
         ranking = fetch_hankyung_ranking(get)
-        signals["ranking"] = {i["cluster_id"]: r for i in issues if (r := rank_signal(i, ranking))}
+        for i in issues:
+            try:
+                r = rank_signal(i, ranking)
+            except Exception:  # noqa: BLE001 — 깨진 사건 하나만 건너뛴다
+                continue
+            if r:
+                signals["ranking"][i["cluster_id"]] = r
     except Exception as exc:  # noqa: BLE001
         log.warning("한경 랭킹 건너뜀: %s", redact(str(exc), api_key))
     if not api_key:
@@ -284,7 +375,7 @@ def collect_signals(issues: list[dict], now: str, get: HttpGet | None = None, ap
         return signals
     try:
         today = datetime.fromisoformat(now).astimezone(KST).date().isoformat()
-        signals["youtube"] = _youtube_signals(issues, now, get, api_key, UsageLedger(usage_path, today))
+        signals["youtube"] = _youtube_signals(issues, now, api_get, api_key, UsageLedger(usage_path, today))
     except Exception as exc:  # noqa: BLE001
         log.warning("유튜브 신호 건너뜀: %s", redact(str(exc), api_key))
     return signals
