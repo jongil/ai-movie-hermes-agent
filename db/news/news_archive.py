@@ -7,7 +7,9 @@
 - **내부 보관 전용**: 외부 공유·게시 금지, 작가 LLM 입력 금지(대표님 결정 2026-11-30). 연계는 제목·링크·인기 수치만.
 - **요청 제한(SSRF 방어)**: 기사 URL은 http(s) + 언론사 도메인 허용 목록만, 접속 전 공인 IP 확인, 리다이렉트도 같은 검사.
   file·ftp·data 핸들러가 없는 전용 opener. robots.txt 확인, 같은 호스트 1초 간격, 응답 5MB·읽기 20초 상한.
-- **파싱 제한**: 중첩 깊이·태그 수·시간 상한을 넘으면 본문 추출을 포기한다(RSS 요약문으로 대체).
+- **파싱 제한**: 본문 추출은 CPU·메모리 상한을 건 별도 프로세스에서 돌리고 시간이 넘으면 끊는다(HTMLParser 내부
+  이차 시간까지 끊기 위해). 프로세스 안에서도 중첩 깊이·태그 수·시간 상한을 둔다. 실패하면 RSS 요약문으로 대체한다.
+- DNS 리바인딩(검사 뒤 재해석)은 코드로 완전히 막지 않는다 → 컨테이너 egress에서 사설·메타데이터 대역 차단을 권장.
 - 본문 추출이 실패하면 RSS 요약문으로 대신하고 `body_source`에 표시한다. `archive()`는 어떤 실패도 예외로 내보내지 않는다.
 - 같은 `digest_id`는 다시 보관하지 않는다(본문도 다시 받지 않음). 기존 줄은 바이트 그대로 보존한다. 동시 실행은 flock으로 막는다.
 """
@@ -19,7 +21,9 @@ import json
 import logging
 import os
 import re
+import resource
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,6 +50,10 @@ BODY_MAX_CHARS = 20_000
 MAX_DEPTH = 200               # 파싱 상한(이상한 HTML로 CPU를 묶지 못하게)
 MAX_TAGS = 100_000
 PARSE_BUDGET_S = 5.0
+ISOLATED_TIMEOUT_S = 8.0      # 별도 프로세스 벽시계 상한
+ISOLATED_CPU_S = 6            # 별도 프로세스 CPU 상한(초)
+ISOLATED_MEM_BYTES = 1 << 30  # 별도 프로세스 주소 공간 상한(1GB)
+ALLOWED_PORTS = (None, 80, 443)
 # sources.json 언론사의 기사 도메인(rss.donga.com 피드의 기사는 www.donga.com)
 ALLOWED_ARTICLE_DOMAINS = ("yna.co.kr", "donga.com", "chosun.com", "khan.co.kr", "hani.co.kr",
                            "mk.co.kr", "hankyung.com", "sbs.co.kr")
@@ -58,14 +66,14 @@ HttpGet = Callable[[str, float], tuple[int, bytes]]
 # ── 요청 제한 ──────────────────────────────────────────────────────────
 
 def is_allowed_article_url(url: str) -> bool:
-    """http(s) + 허용 언론사 도메인(정확히 같거나 하위 도메인) + 계정 정보 없음 + IP 리터럴 아님."""
+    """http(s) + 허용 언론사 도메인(정확히 같거나 하위 도메인) + 기본 포트 + 계정 정보 없음 + IP 리터럴 아님."""
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
-        _ = parts.port                    # 잘못된 포트면 ValueError
+        port = parts.port                 # 잘못된 포트면 ValueError
     except ValueError:
         return False
-    if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc:
+    if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc or port not in ALLOWED_PORTS:
         return False
     try:
         ipaddress.ip_address(host)
@@ -82,14 +90,31 @@ def _assert_public(url: str) -> None:
     parts = urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     for *_, addr in socket.getaddrinfo(parts.hostname, port, proto=socket.IPPROTO_TCP):
-        if not ipaddress.ip_address(addr[0]).is_global:
+        if not _is_public_ip(addr[0]):
             raise urllib.error.URLError(f"비공인 주소 거부: {parts.hostname}")
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public_ip(value: str) -> bool:
+    """공인 IP인가. IPv6 안에 IPv4를 담는 대역(mapped·6to4·Teredo·NAT64)은 담긴 IPv4까지 확인한다."""
+    ip = ipaddress.ip_address(value.split("%", 1)[0])
+    if not ip.is_global:
+        return False
+    if ip.version == 6:
+        inner = [ip.ipv4_mapped, ip.sixtofour, ip.teredo[1] if ip.teredo else None,
+                 ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if ip in _NAT64 else None]
+        return all(v is None or v.is_global for v in inner)
+    return True
 
 
 class _AllowlistRedirect(urllib.request.HTTPRedirectHandler):
     """리다이렉트 대상도 허용 목록·공인 IP 검사를 통과해야 따라간다."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req is not None and urlsplit(req.full_url).scheme == "https" and urlsplit(newurl).scheme != "https":
+            raise urllib.error.URLError("https→http 리다이렉트 거부")
         _assert_public(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -132,7 +157,8 @@ _BLOCK = {"p", "div", "li", "h2", "h3", "h4", "section", "article"}
 _NOISE_ATTR = re.compile(r"comment|reply|댓글|related|recommend|ranking|popular", re.I)
 _JUNK_LINES = {"광고", "이미지 확대", "AD"}
 _CHARSET = re.compile(rb"""charset\s*=\s*["']?([A-Za-z0-9_-]+)""")
-_TAG = re.compile(r"<[^>]+>")
+_TAG = re.compile(r"<[^<>]{0,500}>")          # 길이 제한(< 반복 입력에서 이차 시간 방지)
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 class _Abort(Exception):
@@ -154,6 +180,7 @@ class _DensityParser(HTMLParser):
         self.skip = 0
         self.score: dict[int, float] = {}
         self.segments: list[tuple[str, tuple[int, ...]]] = []
+        self.ids: tuple[int, ...] = ()          # 현재 스택 id(스택이 바뀔 때만 새로 만들어 세그먼트끼리 공유)
         self.deadline = time.monotonic() + PARSE_BUDGET_S
 
     def _guard(self):
@@ -162,28 +189,31 @@ class _DensityParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         self._guard()
-        ids = tuple(i for _, i in self.stack)
         if tag in _VOID:
             if tag == "br":
-                self.segments.append(("\n", ids))
+                self.segments.append(("\n", self.ids))
             return
         self.counter += 1
         self.stack.append((tag, self.counter))
+        self.ids = self.ids + (self.counter,)
         noisy = any(k in ("id", "class") and v and _NOISE_ATTR.search(v) for k, v in attrs)
         if tag in _SKIP or noisy:
             self.stack[-1] = (tag + "#skip", self.counter)
             self.skip += 1
         if tag in _BLOCK:
-            self.segments.append(("\n", ids + (self.counter,)))
+            self.segments.append(("\n", self.ids))
 
     def handle_endtag(self, tag):
+        self._guard()
         for k in range(len(self.stack) - 1, -1, -1):
             if self.stack[k][0].split("#")[0] == tag:
                 self.skip -= sum(1 for t, _ in self.stack[k:] if t.endswith("#skip"))
                 del self.stack[k:]
+                self.ids = self.ids[:k]
                 return
 
     def handle_data(self, data):
+        self._guard()
         text = data.strip()
         if self.skip or not text:
             return
@@ -192,10 +222,11 @@ class _DensityParser(HTMLParser):
             return
         owner = blocks[-2] if blocks[-1][0] == "p" and len(blocks) > 1 else blocks[-1]
         self.score[owner[1]] = self.score.get(owner[1], 0) + len(text)
-        self.segments.append((data, tuple(i for _, i in self.stack)))
+        self.segments.append((data, self.ids))
 
 
 def _clean(text: str) -> str:
+    text = _CONTROL.sub("", text.replace("\r", "\n"))
     lines = [re.sub(r"[ \t ]+", " ", ln).strip() for ln in text.split("\n")]
     kept = [ln for ln in lines if ln and ln not in _JUNK_LINES]
     return "\n".join(kept)[:BODY_MAX_CHARS]
@@ -237,6 +268,33 @@ def extract_body(html: str) -> str:
     return _clean("".join(d for d, anc in parser.segments if winner in anc))
 
 
+def _child_limits() -> None:
+    """별도 프로세스 자원 상한(CPU 초·주소 공간). 지원 안 되는 플랫폼에서는 건너뛴다."""
+    for limit, value in ((resource.RLIMIT_CPU, ISOLATED_CPU_S), (resource.RLIMIT_AS, ISOLATED_MEM_BYTES)):
+        try:
+            resource.setrlimit(limit, (value, value))
+        except (ValueError, OSError):
+            pass
+
+
+def extract_body_isolated(html: str, timeout: float = ISOLATED_TIMEOUT_S) -> str:
+    """extract_body를 자원 상한을 건 별도 프로세스에서 실행한다. 시간·자원 초과나 실패면 빈 문자열."""
+    try:
+        proc = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "--extract"],
+                              input=html.encode("utf-8", "replace"), capture_output=True, timeout=timeout,
+                              preexec_fn=_child_limits, check=False)
+    except subprocess.TimeoutExpired:
+        log.info("본문 추출 시간 초과(%.0f초)로 포기", timeout)
+        return ""
+    except OSError as exc:
+        log.warning("본문 추출 프로세스 실행 실패: %r", str(exc)[:200])
+        return ""
+    if proc.returncode != 0:
+        log.info("본문 추출 프로세스 실패(종료 코드 %d)", proc.returncode)
+        return ""
+    return proc.stdout.decode("utf-8", "replace")[:BODY_MAX_CHARS]
+
+
 def decode_html(raw: bytes) -> str:
     m = _CHARSET.search(raw[:4096])
     encoding = m.group(1).decode("ascii") if m else "utf-8"
@@ -264,13 +322,13 @@ def fetch_body(issue: dict, get: HttpGet, robots: RobotsCache | None = None) -> 
             status, raw = get(url, TIMEOUT_S)
             if status != 200:
                 continue
-            body = extract_body(decode_html(raw))
+            body = extract_body_isolated(decode_html(raw))
             if len(body) >= BODY_MIN_CHARS:
                 return {"body": body, "body_source": "article", "body_url": url}
         except Exception as exc:  # noqa: BLE001 — 출처 단위 격리
             log.warning("본문 수집 실패 %s: %r", _short(url), str(exc)[:200])
     first = sources[0] if sources else {}
-    snippet = first.get("snippet") if isinstance(first.get("snippet"), str) else ""
+    snippet = _clean(first["snippet"]) if isinstance(first.get("snippet"), str) else ""
     url = first.get("url") if isinstance(first.get("url"), str) else ""
     return {"body": snippet, "body_source": "rss_snippet", "body_url": url}
 
@@ -287,7 +345,7 @@ def _dumps(rec: dict) -> bytes:
     text = json.dumps(rec, ensure_ascii=False)
     for ch in (" ", " ", "\x85"):
         text = text.replace(ch, f"\\u{ord(ch):04x}")
-    return text.encode("utf-8")
+    return text.encode("utf-8", "replace")            # 짝 없는 서로게이트는 ?로
 
 
 def _read_lines(path: Path) -> tuple[list[bytes], list[dict]]:
@@ -334,15 +392,24 @@ def _record(field: str, order: int, issue: dict, body: dict, digest_id: str, now
     }
 
 
+def _count(value) -> str:
+    """숫자면 천 단위 쉼표, 아니면 이스케이프한 원문(렌더링이 실패하지 않게)."""
+    if isinstance(value, bool):
+        return _md_inline(value)
+    if isinstance(value, int):
+        return f"{value:,}"
+    return _md_inline(value if value is not None else 0)
+
+
 def _popularity_line(pop) -> str:
     if not isinstance(pop, dict):
         return ""
     parts = []
     yt = pop.get("youtube")
     if isinstance(yt, dict):
-        parts.append(f"유튜브 조회 {int(yt.get('views') or 0):,}·댓글 {int(yt.get('comments') or 0):,}")
+        parts.append(f"유튜브 조회 {_count(yt.get('views'))}·댓글 {_count(yt.get('comments'))}")
     if pop.get("hankyung_rank"):
-        parts.append(f"한경 많이 본 {pop['hankyung_rank']}위")
+        parts.append(f"한경 많이 본 {_count(pop['hankyung_rank'])}위")
     return " · ".join(parts)
 
 
@@ -395,7 +462,7 @@ def _archive_locked(picked: dict, digest_id: str, now: str, get: HttpGet, jsonl:
     raw, rows = _read_lines(jsonl)
     if any(r.get("digest_id") == digest_id for r in rows):
         if not md.exists():
-            _atomic_write(md, render_markdown(day, rows).encode("utf-8"))
+            _write_markdown(md, day, rows)
         return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": True}
     robots = RobotsCache(get)
     new = []
@@ -408,8 +475,18 @@ def _archive_locked(picked: dict, digest_id: str, now: str, get: HttpGet, jsonl:
     if not new:
         return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": False}
     _atomic_write(jsonl, b"\n".join(raw + [_dumps(r) for r in new]) + b"\n")
-    _atomic_write(md, render_markdown(day, rows + new).encode("utf-8"))
-    return {"jsonl": str(jsonl), "md": str(md), "added": len(new), "skipped": False}
+    md_ok = _write_markdown(md, day, rows + new)
+    return {"jsonl": str(jsonl), "md": str(md), "added": len(new), "skipped": False, **({} if md_ok else {"md_error": True})}
+
+
+def _write_markdown(md: Path, day: str, rows: list[dict]) -> bool:
+    """md 실패는 jsonl 결과를 덮지 않는다(경고만). 다음 회차나 md가 없을 때 다시 만든다."""
+    try:
+        _atomic_write(md, render_markdown(day, rows).encode("utf-8", "replace"))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("md 생성 실패: %r", str(exc)[:200])
+        return False
 
 
 def archive(picked: dict[str, list[dict]], digest_id: str, now: str, get: HttpGet | None = None,
@@ -429,9 +506,14 @@ def archive(picked: dict[str, list[dict]], digest_id: str, now: str, get: HttpGe
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": True, "busy": True}
+                return {"jsonl": str(jsonl), "md": str(md), "added": 0, "skipped": False, "busy": True}
             get = get or throttled(safe_get, time.sleep, time.monotonic)
             return _archive_locked(picked, digest_id, now, get, jsonl, md)
     except Exception as exc:  # noqa: BLE001 — 다이제스트를 막지 않는다
         log.warning("본문 보관 실패: %r", str(exc)[:200])
         return {"error": str(exc)[:200], "added": 0}
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--extract"]:
+    # extract_body_isolated의 자식 프로세스: stdin HTML → stdout 본문
+    sys.stdout.buffer.write(extract_body(sys.stdin.buffer.read().decode("utf-8", "replace")).encode("utf-8", "replace"))

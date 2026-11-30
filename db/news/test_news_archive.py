@@ -256,3 +256,74 @@ def test_redirect_to_disallowed_host_is_refused():
     handler = na._AllowlistRedirect()
     with pytest.raises(urllib.error.URLError):
         handler.redirect_request(None, None, 302, "Found", {}, "http://ollama:11434/api/tags")
+
+
+# ── 리뷰 반영 (보안 2차·정확성 2차) ─────────────────────────────────────
+
+def test_isolated_extraction_kills_pathological_html_quickly():
+    """HTMLParser 내부 이차 시간(<!-- 반복 등)은 파서 안의 상한으로 못 끊는다 → 별도 프로세스 시간 상한으로 끊는다."""
+    import time as _t
+    start = _t.monotonic()
+    assert na.extract_body_isolated("<!--" * 300_000, timeout=1.0) == ""
+    assert _t.monotonic() - start < 4
+
+
+def test_isolated_extraction_returns_same_body_as_in_process():
+    assert na.extract_body_isolated(ARTICLE_HTML) == na.extract_body(ARTICLE_HTML)
+
+
+def test_chosun_tag_strip_is_linear_on_many_lt():
+    import time as _t
+    html = 'Fusion.globalContent={"content_elements":[{"type":"text","content":"' + "<" * 200_000 + '본문"}]};'
+    start = _t.monotonic()
+    na.extract_body(html)
+    assert _t.monotonic() - start < 2
+
+
+def test_one_bad_issue_does_not_block_others(tmp_path):
+    get, _ = make_get({})
+    bad = snippet_issue("c_bad", "x")
+    bad["title"] = "a\ud800b"                                       # 짝 없는 서로게이트
+    odd = {**snippet_issue("c_odd", "y"), "popularity": {"youtube": {"views": "1.2만", "comments": None}}}
+    res = na.archive({"경제": [bad, snippet_issue("c_ok", "z"), odd]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    assert res["added"] == 3 and "error" not in res
+    assert (tmp_path / "2026" / "2026-11-30.md").exists()
+
+
+def test_snippet_fallback_is_capped_and_control_chars_removed():
+    get, _ = make_get({})
+    it = snippet_issue("c1", "가" * 30_000 + "\x1b[31m‮")
+    got = na.fetch_body(it, get)
+    assert len(got["body"]) <= na.BODY_MAX_CHARS
+    assert "\x1b" not in na._clean("앞\x1b[31m뒤‮​끝") and "‮" not in na._clean("a‮b")
+
+
+def test_url_ports_and_downgrade_are_refused():
+    import urllib.error
+    import urllib.request
+    import pytest
+    assert not na.is_allowed_article_url("https://www.yna.co.kr:6379/x")
+    assert na.is_allowed_article_url("https://www.yna.co.kr:443/x")
+    req = urllib.request.Request("https://www.yna.co.kr/a")
+    with pytest.raises(urllib.error.URLError):
+        na._AllowlistRedirect().redirect_request(req, None, 302, "Found", {}, "http://www.yna.co.kr/a")
+
+
+def test_embedded_ipv4_in_ipv6_is_checked(monkeypatch):
+    import socket
+    import urllib.error
+    import pytest
+    for addr in ("2002:7f00:1::", "::ffff:127.0.0.1", "64:ff9b::7f00:1"):
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, _x=addr, **k: [(socket.AF_INET6, 1, 6, "", (_x, 443, 0, 0))])
+        with pytest.raises(urllib.error.URLError):
+            na._assert_public("https://www.yna.co.kr/x")
+
+
+def test_busy_lock_is_not_reported_as_done(tmp_path):
+    import fcntl
+    get, _ = make_get({})
+    tmp_path.mkdir(exist_ok=True)
+    with open(tmp_path / ".lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        res = na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    assert res["busy"] is True and res["skipped"] is False and res["added"] == 0
