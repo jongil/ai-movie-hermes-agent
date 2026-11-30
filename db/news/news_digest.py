@@ -1,5 +1,10 @@
-"""뉴스 다이제스트 (cron 진입점): 수집 → 선별 → 슬랙 메시지 → hermes send → 발송 기록.
+"""뉴스 다이제스트 (cron 진입점): 수집 → 분야별 선별 → 인기 신호 → 슬랙 메시지 → hermes send → 발송 기록 → 본문 보관.
 
+- 분야(경제·부동산·정책·노후·AI·일자리)마다 후보 CANDIDATES_PER_FIELD건을 뽑고, 인기 점수(보도 언론사 수·한경 많이 본
+  뉴스 순위·뉴스 채널 유튜브 조회/댓글)로 다시 정렬해 SHOW_PER_FIELD건을 올린다(2026-11-30 결정).
+  인기 신호를 못 모으면 선별 순서 그대로 올린다. 슬랙에는 인기 **수치**만 올린다(영상 제목·채널명 등 외부 텍스트 제외).
+- 게시가 확실히 성공한 회차만 선정 기사 본문을 내부 보관한다(news_archive, 외부 공유 금지). 보관 실패는 게시 결과를
+  바꾸지 않고 결과 JSON에만 남긴다. 타임아웃(pending) 회차는 보관하지 않는다.
 - LLM 요약은 넣지 않는다: 사건 제목·보도 언론사 수·언론사별 링크만 올린다(2026-11-29 결정).
   요약의 숫자 게이트가 독립 리뷰 4회 연속 우회됨(자유 문장에서 한국어 숫자 표현을 빠짐없이 찾는 문제) →
   숫자 자리표시(LLM은 숫자를 쓰지 않고 코드가 원문 숫자를 채움) 설계로 다시 붙인다. 이전 작업은 wip 브랜치에 보존.
@@ -32,7 +37,9 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import news_archive  # noqa: E402
 import news_collect  # noqa: E402
+import news_popularity  # noqa: E402
 import news_select  # noqa: E402
 import news_store  # noqa: E402
 
@@ -48,6 +55,10 @@ _WEEKDAYS = "월화수목금토일"
 _MEDIA = re.compile(r"(media):", re.IGNORECASE)
 _URL_UNSAFE = re.compile(r"[\s|<>]")
 FOOTER = '대본으로 만들려면 제작 채널에서 `"주제" 대본 써줘`라고 요청해 주세요.'
+CANDIDATES_PER_FIELD = 10     # 분야별 인기 재정렬 후보 수
+SHOW_PER_FIELD = 5            # 분야별 게시 수
+TITLE_MAX_CHARS = 200
+SLACK_MAX_CHARS = 38_000      # hermes 슬랙 어댑터 상한 39,000(넘으면 잘림) → 넘기 전에 실패로 처리
 
 
 @dataclass(frozen=True)
@@ -58,13 +69,15 @@ class Paths:
     corpus: Path
     queue: Path
     lock: Path
+    usage: Path = news_popularity.USAGE_PATH          # 유튜브 API 일일 사용량 장부
+    archive: Path = news_archive.ARCHIVE_DIR          # 본문 보관 루트(내부 전용)
 
 
 def default_paths() -> Paths:
     db = HERE.parent
     return Paths(store=HERE / "articles.jsonl", sources=HERE / "sources.json", digests=HERE / "digests.jsonl",
                  corpus=db / "corpus" / "index.jsonl", queue=db / "topics" / "queue.jsonl",
-                 lock=HERE / ".digest.lock")
+                 lock=HERE / ".digest.lock", usage=news_popularity.USAGE_PATH, archive=news_archive.ARCHIVE_DIR)
 
 
 # ---- 메시지 ----
@@ -85,20 +98,72 @@ def _link(source: dict) -> str:
     return f"<{url}|{slack_escape(source['name'])}>"
 
 
-def _format_item(no: int, item: dict) -> list[str]:
-    issue = item["issue"]
-    lines = [f"*{no}. {slack_escape(issue['title'])}*  · 보도 {len(issue['outlets'])}곳"]
-    lines.append("출처: " + " · ".join(_link(s) for s in issue["sources"]))
+def _title(issue: dict) -> str:
+    title = re.sub(r"\s+", " ", str(issue.get("title", ""))).strip()
+    return title if len(title) <= TITLE_MAX_CHARS else title[:TITLE_MAX_CHARS] + "…"
+
+
+def _int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _popularity_text(pop) -> str:
+    """인기 수치만(조회·댓글·한경 순위). 신호가 없으면 빈 문자열."""
+    if not isinstance(pop, dict):
+        return ""
+    parts = []
+    yt = pop.get("youtube")
+    if isinstance(yt, dict):
+        views, comments = _int(yt.get("views")), _int(yt.get("comments"))
+        if views is not None:
+            parts.append(f"유튜브 조회 {views:,}")
+        if comments is not None:
+            parts.append(f"댓글 {comments:,}")
+    rank = _int(pop.get("hankyung_rank"))
+    if rank:
+        parts.append(f"한경 많이 본 {rank}위")
+    return " · ".join(parts)
+
+
+def _format_item(no: int, issue: dict) -> list[str]:
+    lines = [f"*{no}. {slack_escape(_title(issue))}*  · 보도 {len(issue['outlets'])}곳"]
+    pop = _popularity_text(issue.get("popularity"))
+    if pop:
+        lines.append(f"인기: {pop}")
+    links = [_link(src) for src in issue.get("sources") or []
+             if isinstance(src, dict) and isinstance(src.get("url"), str)
+             and news_archive.is_allowed_article_url(src["url"])]
+    lines.append("출처: " + (" · ".join(links) if links else "링크 없음"))
     return lines
 
 
-def format_message(items: list[dict], now: str) -> str:
-    """items: [{"issue"}] → 슬랙 mrkdwn 본문."""
-    out = [f"*시사 뉴스 다이제스트* · {_kst_label(now)}",
-           "_최근 24시간 · 2곳 이상 언론사가 보도한 사건 · 자세한 내용은 기사 링크에서_", ""]
-    for no, item in enumerate(items, 1):
-        out += _format_item(no, item) + [""]
-    out.append(FOOTER)
+def _rules_line() -> str:
+    """선별 기준 안내(news_select 설정에서 만든다 → 기준이 바뀌어도 문구가 맞다)."""
+    base = f"최근 {news_select.DEFAULT_HOURS}시간 · {news_select.MIN_OUTLETS}곳 이상 언론사가 보도"
+    extra = [f"{f}: {news_select.HOURS_BY_FIELD.get(f, news_select.DEFAULT_HOURS)}시간·"
+             f"{news_select.MIN_OUTLETS_BY_FIELD.get(f, news_select.MIN_OUTLETS)}곳 이상"
+             for f in news_select.FIELD_KEYWORDS
+             if f in news_select.HOURS_BY_FIELD or f in news_select.MIN_OUTLETS_BY_FIELD]
+    rules = base + (f"({', '.join(extra)})" if extra else "")
+    return f"_분야별 인기 순 최대 {SHOW_PER_FIELD}건 · {rules} · 자세한 내용은 기사 링크에서_"
+
+
+def format_message(picked: dict[str, list[dict]], now: str) -> str:
+    """picked: {분야: [이슈]} → 슬랙 mrkdwn 본문. 분야는 news_select.FIELD_KEYWORDS 순서로 모두 표시한다."""
+    out = [f"*시사 뉴스 다이제스트* · {_kst_label(now)}", _rules_line()]
+    for field in news_select.FIELD_KEYWORDS:
+        out += ["", f"*【{field}】*"]
+        issues = picked.get(field) or []
+        if not issues:
+            out.append("_새 사건 없음_")
+        for no, issue in enumerate(issues, 1):
+            out += _format_item(no, issue)
+    out += ["", FOOTER]
     return neutralize_directives("\n".join(out))
 
 
@@ -133,13 +198,23 @@ def digest_id_for(now: str) -> str:
     return datetime.fromisoformat(now).astimezone(KST).strftime("%Y%m%d-%H%M%S")
 
 
+def _popularity_record(pop) -> dict | None:
+    """기록용 인기 수치(외부 텍스트 제외). 나중에 trend-researcher가 기사 찾을 때 쓴다."""
+    if not isinstance(pop, dict):
+        return None
+    yt = pop.get("youtube") if isinstance(pop.get("youtube"), dict) else {}
+    return {"score": pop.get("score"), "hankyung_rank": _int(pop.get("hankyung_rank")),
+            "youtube_views": _int(yt.get("views")), "youtube_comments": _int(yt.get("comments"))}
+
+
 def record_digest(path: Path, digest_id: str, now: str, items: list[dict]) -> None:
-    """게시 전 pending 기록(items 포함). 실패하면 예외 → 게시하지 않는다."""
+    """게시 전 pending 기록(items: 평평한 목록, 분야 포함). 실패하면 예외 → 게시하지 않는다."""
     _append(path, {
         "digest_id": digest_id, "status": "pending", "sent_at": now,
-        "items": [{"no": no, "cluster_id": it["issue"]["cluster_id"], "title": it["issue"]["title"],
-                   "outlets": it["issue"]["outlets"],
-                   "sources": [{"name": s["name"], "url": s["url"]} for s in it["issue"]["sources"]]}
+        "items": [{"no": no, "field": it.get("field"), "cluster_id": it["issue"]["cluster_id"],
+                   "title": it["issue"]["title"], "outlets": it["issue"]["outlets"],
+                   "sources": [{"name": s["name"], "url": s["url"]} for s in it["issue"]["sources"]],
+                   "popularity": _popularity_record(it["issue"].get("popularity"))}
                   for no, it in enumerate(items, 1)],
     })
 
@@ -152,8 +227,8 @@ def mark_digest(path: Path, digest_id: str, status: str) -> None:
         log.warning("발송 상태(%s) 기록 실패: %s", status, type(exc).__name__)
 
 
-def publish(paths: Paths, now: str, items: list[dict], message: str, send: Callable) -> None:
-    """pending 기록 → 게시 → sent/failed. 타임아웃은 게시 여부를 알 수 없으므로 pending을 남긴다."""
+def publish(paths: Paths, now: str, items: list[dict], message: str, send: Callable) -> str:
+    """pending 기록 → 게시 → sent/failed. 타임아웃은 게시 여부를 알 수 없으므로 pending을 남긴다. digest_id 반환."""
     digest_id = digest_id_for(now)
     record_digest(paths.digests, digest_id, now, items)
     try:
@@ -165,6 +240,7 @@ def publish(paths: Paths, now: str, items: list[dict], message: str, send: Calla
         mark_digest(paths.digests, digest_id, "failed")
         raise
     mark_digest(paths.digests, digest_id, "sent")
+    return digest_id
 
 
 # ---- 파이프라인 ----
@@ -194,23 +270,52 @@ def check_collect(collected: dict, sources: Path) -> None:
         raise RuntimeError(f"수집 실패 {len(errors)}/{total if total is not None else '?'}곳: {names}"[:150])
 
 
-def _pipeline(paths: Paths, now: str, collect: Callable, select: Callable,
-              send: Callable, dry_run: bool) -> dict:
+def _with_popularity(paths: Paths, picked: dict, now: str, signals: Callable | None) -> tuple[dict, dict]:
+    """인기 신호로 분야별 재정렬해 SHOW_PER_FIELD건만 남긴다. 신호 수집이 실패하면 선별 순서 그대로."""
+    data: dict = {"ranking": {}, "youtube": {}}
+    if signals is not None:
+        try:
+            data = signals(paths, [i for issues in picked.values() for i in issues], now) or data
+        except Exception as exc:  # noqa: BLE001 — 인기 신호는 선택 사항
+            log.warning("인기 신호 건너뜀: %s", type(exc).__name__)
+    ranked = news_popularity.apply_popularity(picked, data, SHOW_PER_FIELD)
+    counts = {"ranking": len(data.get("ranking") or {}), "youtube": len(data.get("youtube") or {})}
+    return ranked, counts
+
+
+def _archive(paths: Paths, ranked: dict, digest_id: str, now: str, archive: Callable | None) -> dict | None:
+    """게시 후 본문 보관. 실패해도 게시 결과를 바꾸지 않는다(결과 JSON에만 남김)."""
+    if archive is None:
+        return None
+    try:
+        return archive(paths, ranked, digest_id, now)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("본문 보관 실패: %s", type(exc).__name__)
+        return {"error": f"{type(exc).__name__}: {str(exc)[:150]}", "added": 0}
+
+
+def _pipeline(paths: Paths, now: str, collect: Callable, select: Callable, send: Callable, dry_run: bool,
+              signals: Callable | None = None, archive: Callable | None = None) -> dict:
     collected = collect(paths.store, paths.sources, now)
     check_collect(collected, paths.sources)
-    issues = select(paths, now)
-    if not issues:
+    picked = select(paths, now)
+    if not any(picked.values()):
         return {"sent": False, "reason": "기준을 넘는 새 이슈 없음", "collect": collected}
-    items = [{"issue": i} for i in issues]
-    message = format_message(items, now)
+    ranked, counts = _with_popularity(paths, picked, now, signals)
+    items = [{"field": f, "issue": i} for f in news_select.FIELD_KEYWORDS for i in ranked.get(f) or []]
+    message = format_message(ranked, now)
+    if len(message) > SLACK_MAX_CHARS:
+        raise RuntimeError(f"메시지 길이 {len(message)}자가 상한 {SLACK_MAX_CHARS}자를 넘음")
     if dry_run:
-        return {"sent": False, "dry_run": True, "message": message, "collect": collected}
-    publish(paths, now, items, message, send)
-    return {"sent": True, "items": len(items), "collect": collected}
+        return {"sent": False, "dry_run": True, "message": message, "collect": collected, "signals": counts}
+    digest_id = publish(paths, now, items, message, send)
+    result = {"sent": True, "items": len(items), "collect": collected, "signals": counts}
+    archived = _archive(paths, ranked, digest_id, now, archive)
+    return result if archived is None else {**result, "archive": archived}
 
 
-def run_digest(paths: Paths, now: str, collect: Callable, select: Callable,
-               send: Callable, dry_run: bool = False) -> dict:
+def run_digest(paths: Paths, now: str, collect: Callable, select: Callable, send: Callable,
+               dry_run: bool = False, signals: Callable | None = None, archive: Callable | None = None) -> dict:
     """다이제스트 1회. 다른 실행 중이면 건너뛰고, 실패하면 짧은 실패 알림을 보낸다."""
     paths.lock.parent.mkdir(parents=True, exist_ok=True)
     with open(paths.lock, "w") as lock:
@@ -219,7 +324,7 @@ def run_digest(paths: Paths, now: str, collect: Callable, select: Callable,
         except BlockingIOError:
             return {"sent": False, "reason": "다른 다이제스트가 실행 중"}
         try:
-            return _pipeline(paths, now, collect, select, send, dry_run)
+            return _pipeline(paths, now, collect, select, send, dry_run, signals, archive)
         except Exception as exc:  # noqa: BLE001 — cron 진입점: 어떤 실패든 알리고 끝낸다
             error = f"{type(exc).__name__}: {str(exc)[:150]}"
             log.error("다이제스트 실패: %s", error)
@@ -237,11 +342,21 @@ def _default_collect(store: Path, sources: Path, now: str) -> dict:
     return news_collect.run(store, sources, news_collect.http_get, now)
 
 
-def _default_select(paths: Paths, now: str) -> list[dict]:
-    return news_select.select(
+def _default_select(paths: Paths, now: str) -> dict[str, list[dict]]:
+    return news_select.select_by_field(
         news_store.load(paths.store), now,
         covered_titles=news_select.covered_titles(paths.corpus, paths.queue),
-        sent_cluster_ids=news_select.recent_sent_cluster_ids(paths.digests, now))
+        sent_cluster_ids=news_select.recent_sent_cluster_ids(paths.digests, now),
+        per_field=CANDIDATES_PER_FIELD)
+
+
+def _default_signals(paths: Paths, issues: list[dict], now: str) -> dict:
+    return news_popularity.collect_signals(issues, now, api_key=news_popularity.load_api_key(),
+                                           usage_path=paths.usage)
+
+
+def _default_archive(paths: Paths, picked: dict, digest_id: str, now: str) -> dict:
+    return news_archive.archive(picked, digest_id, now, root=paths.archive)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -252,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     now = datetime.now(timezone.utc).isoformat()
     res = run_digest(default_paths(), now, collect=_default_collect, select=_default_select,
-                     send=hermes_send, dry_run=args.dry_run)
+                     send=hermes_send, dry_run=args.dry_run, signals=_default_signals, archive=_default_archive)
     if args.dry_run and "message" in res:
         print(res.pop("message"))
     print(json.dumps(res, ensure_ascii=False))

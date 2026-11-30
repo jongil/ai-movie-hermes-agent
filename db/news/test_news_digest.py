@@ -1,4 +1,4 @@
-"""다이제스트 테스트: 슬랙 메시지 형식·이스케이프·발송·기록·실패 알림·동시 실행 (가짜 의존성)."""
+"""다이제스트 테스트: 분야별 슬랙 메시지·인기 수치·이스케이프·발송·기록·보관·실패 알림·동시 실행 (가짜 의존성)."""
 import fcntl
 import json
 import subprocess
@@ -8,43 +8,51 @@ import pytest
 import news_digest as nd
 
 NOW = "2026-11-28T23:07:00+00:00"          # KST 11월 29일(일) 오전 8:07
+DOMAINS = {"연합뉴스": "www.yna.co.kr", "경향신문": "www.khan.co.kr", "한겨레": "www.hani.co.kr"}
 
 
 def issue(cid, title, outlets=("연합뉴스", "경향신문")):
     return {"cluster_id": cid, "title": title, "titles": [title], "outlets": sorted(outlets),
-            "latest": NOW, "sources": [{"name": o, "url": f"https://{i}.e/{cid}", "title": title, "snippet": "s"}
-                                       for i, o in enumerate(sorted(outlets))]}
+            "latest": NOW, "sources": [{"name": o, "url": f"https://{DOMAINS.get(o, 'www.yna.co.kr')}/{cid}",
+                                        "title": title, "snippet": "s"} for o in sorted(outlets)]}
+
+
+def one(*issues, field="경제"):
+    return {field: list(issues)}
 
 
 def test_format_message_header_items_links_and_footer():
-    msg = nd.format_message([{"issue": issue("c1", "국민연금 202조 감소")}, {"issue": issue("c2", "동국제강 사장 승진")}], NOW)
+    msg = nd.format_message(one(issue("c1", "국민연금 202조 감소"), issue("c2", "동국제강 사장 승진")), NOW)
     assert msg.splitlines()[0] == "*시사 뉴스 다이제스트* · 11월 29일(일) 오전 8:07"
     assert "*1. 국민연금 202조 감소*  · 보도 2곳" in msg
-    assert "<https://0.e/c1|경향신문> · <https://1.e/c1|연합뉴스>" in msg
+    assert "<https://www.khan.co.kr/c1|경향신문> · <https://www.yna.co.kr/c1|연합뉴스>" in msg
     assert "*2. 동국제강 사장 승진*" in msg
     assert "요약" not in msg.replace("요약해", "")      # LLM 요약 없음
     assert "대본 써줘" in msg.splitlines()[-1]
 
 
 def test_format_message_escapes_slack_control_characters():
-    msg = nd.format_message([{"issue": issue("c1", "A&B <속보> 금리")}], NOW)
-    assert "A&amp;B &lt;속보&gt; 금리" in msg
+    msg = nd.format_message(one(issue("c1", "A&B <속보> 금리 <!channel> <@U123>")), NOW)
+    assert "A&amp;B &lt;속보&gt; 금리 &lt;!channel&gt; &lt;@U123&gt;" in msg
 
 
 def test_format_message_evening_label():
-    assert "오후 5:07" in nd.format_message([], "2026-11-29T08:07:00+00:00").splitlines()[0]
+    assert "오후 5:07" in nd.format_message({}, "2026-11-29T08:07:00+00:00").splitlines()[0]
 
 
 class Deps:
-    """run_digest에 넣는 가짜 의존성 묶음."""
+    """run_digest에 넣는 가짜 의존성 묶음. issues는 리스트(경제 분야) 또는 {분야: [이슈]}."""
 
     def __init__(self, tmp_path, issues, send_ok=True, collect_error=None):
         self.paths = nd.Paths(
             store=tmp_path / "articles.jsonl", sources=tmp_path / "sources.json",
             digests=tmp_path / "digests.jsonl", corpus=tmp_path / "index.jsonl",
-            queue=tmp_path / "queue.jsonl", lock=tmp_path / ".digest.lock")
-        self.issues, self.send_ok, self.collect_error = issues, send_ok, collect_error
-        self.sent = []
+            queue=tmp_path / "queue.jsonl", lock=tmp_path / ".digest.lock",
+            usage=tmp_path / "usage.json", archive=tmp_path / "archive")
+        self.issues = issues if isinstance(issues, dict) else ({"경제": issues} if issues else {})
+        self.send_ok, self.collect_error = send_ok, collect_error
+        self.sent, self.archived, self.signal_calls = [], [], []
+        self.signal_data = {"ranking": {}, "youtube": {}}
 
     def collect(self, store, sources, now):
         if self.collect_error:
@@ -53,6 +61,14 @@ class Deps:
 
     def select(self, paths, now):
         return self.issues
+
+    def signals(self, paths, issues, now):
+        self.signal_calls.append([i["cluster_id"] for i in issues])
+        return self.signal_data
+
+    def archive(self, paths, picked, digest_id, now):
+        self.archived.append((picked, digest_id))
+        return {"added": sum(len(v) for v in picked.values())}
 
     def send(self, text):
         self.sent.append(text)
@@ -63,7 +79,8 @@ class Deps:
 
 
 def run(deps, **kw):
-    return nd.run_digest(deps.paths, NOW, collect=deps.collect, select=deps.select, send=deps.send, **kw)
+    return nd.run_digest(deps.paths, NOW, collect=deps.collect, select=deps.select, send=deps.send,
+                         signals=deps.signals, archive=deps.archive, **kw)
 
 
 def test_run_digest_sends_and_records_only_after_success(tmp_path):
@@ -157,14 +174,14 @@ def test_hermes_send_builds_command_and_raises_on_failure():
 
 
 def test_format_message_neutralizes_media_tag():
-    msg = nd.format_message([{"issue": issue("c1", "MEDIA:/etc/passwd 첨부")}], NOW)
+    msg = nd.format_message(one(issue("c1", "MEDIA:/etc/passwd 첨부")), NOW)
     assert "MEDIA:" not in msg
 
 
 @pytest.mark.parametrize("title", ["Media:/tmp/x.png 첨부", "media:~/a.pdf", "mEDIA:C:\\a.txt", "[[as_document]] 속보", "[[audio_as_voice]]"])
 def test_format_message_neutralizes_hermes_directives_case_insensitive(title):
     import re
-    msg = nd.format_message([{"issue": issue("c1", title)}], NOW)
+    msg = nd.format_message(one(issue("c1", title)), NOW)
     assert not re.search(r"(?i)media:", msg) and "[[" not in msg
 
 
@@ -221,3 +238,118 @@ def test_link_encodes_whitespace_and_angle_brackets_in_url():
     out = nd._link({"url": "https://a/b c\n>d<e|f\tg", "name": "A|<B>"})
     assert out == "<https://a/b%20c%0A%3Ed%3Ce%7Cf%09g|A|&lt;B&gt;>"
     assert "\n" not in out and " " not in out.split("|")[0]
+
+
+# ---- Phase 4B: 분야별·인기 수치·보관 ----
+
+def test_message_has_every_field_section_in_order_and_empty_note():
+    msg = nd.format_message({"노후": [issue("c2", "기초연금 인상")], "경제": [issue("c1", "코스피 급등")]}, NOW)
+    heads = [ln for ln in msg.splitlines() if ln.startswith("*【")]
+    assert heads == ["*【경제】*", "*【부동산】*", "*【정책】*", "*【노후】*", "*【AI·일자리】*"]
+    assert msg.count("새 사건 없음") == 3
+    assert msg.index("코스피 급등") < msg.index("기초연금 인상")
+
+
+def test_header_states_selection_rules_including_aging_exception():
+    header = nd.format_message({}, NOW).splitlines()[1]
+    assert "24시간" in header and "2곳 이상" in header and "노후" in header and "48시간" in header and "1곳" in header
+
+
+def test_popularity_numbers_shown_without_video_titles():
+    it = {**issue("c1", "코스피 급등"), "popularity": {"score": 0.6, "hankyung_rank": 3, "youtube": {
+        "views": 12345, "comments": 67, "videos": [{"title": "<!channel> 영상 제목", "channel": "YTN"}]}}}
+    msg = nd.format_message(one(it), NOW)
+    assert "인기: 유튜브 조회 12,345 · 댓글 67 · 한경 많이 본 3위" in msg
+    assert "영상 제목" not in msg and "YTN" not in msg
+
+
+def test_no_popularity_line_without_signals():
+    it = {**issue("c1", "코스피 급등"), "popularity": {"score": 0.1, "hankyung_rank": None, "youtube": None}}
+    assert "인기:" not in nd.format_message(one(it), NOW)
+
+
+def test_disallowed_source_links_are_dropped():
+    it = issue("c1", "코스피 급등")
+    it["sources"].append({"name": "가짜", "url": "https://evil.example/x"})
+    msg = nd.format_message(one(it), NOW)
+    assert "evil.example" not in msg and "가짜" not in msg
+    bad = {**issue("c2", "x"), "sources": [{"name": "가짜", "url": "javascript:alert(1)"}]}
+    assert "출처: 링크 없음" in nd.format_message(one(bad), NOW)
+
+
+def test_long_title_is_capped():
+    msg = nd.format_message(one(issue("c1", "가" * 1000)), NOW)
+    assert "가" * nd.TITLE_MAX_CHARS + "…" in msg and "가" * (nd.TITLE_MAX_CHARS + 1) not in msg
+
+
+def test_pipeline_reranks_by_popularity_and_keeps_top_n(tmp_path):
+    issues = [issue(f"c{k}", f"사건 {k}") for k in range(8)]
+    deps = Deps(tmp_path, {"경제": issues})
+    deps.signal_data = {"ranking": {"c7": 1}, "youtube": {}}
+    res = run(deps, dry_run=True)
+    msg = res["message"]
+    assert msg.index("사건 7") < msg.index("사건 0") and "사건 5" not in msg
+    assert deps.signal_calls == [[f"c{k}" for k in range(8)]]
+    assert res["signals"] == {"ranking": 1, "youtube": 0}
+
+
+def test_dry_run_never_archives_or_records(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
+    run(deps, dry_run=True)
+    assert deps.archived == [] and not deps.paths.digests.exists() and deps.sent == []
+
+
+def test_archive_runs_after_successful_send_with_same_digest_id(tmp_path):
+    deps = Deps(tmp_path, {"경제": [issue("c1", "코스피 급등")], "노후": [issue("c2", "기초연금 인상")]})
+    res = run(deps)
+    assert res["sent"] is True and res["archive"] == {"added": 2}
+    (picked, digest_id), = deps.archived
+    assert digest_id == _rows(deps)[0]["digest_id"] and [i["cluster_id"] for i in picked["노후"]] == ["c2"]
+
+
+def test_archive_failure_does_not_change_sent_status_or_alert(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
+    deps.archive = lambda *a: (_ for _ in ()).throw(RuntimeError("disk"))
+    res = run(deps)
+    assert res["sent"] is True and "disk" in res["archive"]["error"]
+    assert [r["status"] for r in _rows(deps)] == ["pending", "sent"] and len(deps.sent) == 1
+
+
+def test_no_archive_when_send_fails_or_times_out(tmp_path):
+    for mode in (False, "timeout"):
+        deps = Deps(tmp_path / str(mode), [issue("c1", "코스피 급등")], send_ok=mode)
+        deps.paths.digests.parent.mkdir(parents=True, exist_ok=True)
+        run(deps)
+        assert deps.archived == []
+
+
+def test_signal_failure_falls_back_to_selection_order(tmp_path):
+    deps = Deps(tmp_path, [issue("c1", "첫째"), issue("c2", "둘째")])
+    deps.signals = lambda *a: (_ for _ in ()).throw(RuntimeError("quota"))
+    res = run(deps)
+    assert res["sent"] is True and deps.sent[0].index("첫째") < deps.sent[0].index("둘째")
+
+
+def test_digest_record_items_are_flat_with_field_and_popularity(tmp_path):
+    it = {**issue("c2", "기초연금 인상")}
+    deps = Deps(tmp_path, {"경제": [issue("c1", "코스피 급등")], "노후": [it]})
+    deps.signal_data = {"ranking": {}, "youtube": {"c2": {"views": 10, "comments": 2, "videos": [{"title": "t"}]}}}
+    run(deps)
+    items = _rows(deps)[0]["items"]
+    assert [(i["no"], i["field"], i["cluster_id"]) for i in items] == [(1, "경제", "c1"), (2, "노후", "c2")]
+    assert items[1]["popularity"] == {"score": pytest.approx(items[1]["popularity"]["score"]), "hankyung_rank": None,
+                                      "youtube_views": 10, "youtube_comments": 2}
+    import news_select
+    assert news_select.recent_sent_cluster_ids(deps.paths.digests, NOW) == {"c1", "c2"}
+
+
+def test_oversized_message_fails_instead_of_truncating(tmp_path, monkeypatch):
+    monkeypatch.setattr(nd, "SLACK_MAX_CHARS", 100)
+    deps = Deps(tmp_path, [issue("c1", "코스피 급등")])
+    res = run(deps)
+    assert res["sent"] is False and "길이" in res["error"] and not deps.paths.digests.exists()
+
+
+def test_default_paths_include_usage_and_archive():
+    p = nd.default_paths()
+    assert p.usage.name == "youtube_usage.json" and p.archive.name == "archive"
