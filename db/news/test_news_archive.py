@@ -69,40 +69,40 @@ def make_get(pages, robots=None):
 
 
 def test_fetch_body_tries_sources_in_order_and_respects_robots():
-    it = issue("c1", "코스피 급등", [("한겨레", "https://hani.example/a"), ("연합뉴스", "https://yna.example/b")])
-    get, calls = make_get({"https://hani.example/a": (200, ARTICLE_HTML), "https://yna.example/b": (200, ARTICLE_HTML)},
-                          robots={"https://hani.example/robots.txt": "User-agent: *\nDisallow: /"})
+    it = issue("c1", "코스피 급등", [("한겨레", "https://www.hani.co.kr/a"), ("연합뉴스", "https://www.yna.co.kr/b")])
+    get, calls = make_get({"https://www.hani.co.kr/a": (200, ARTICLE_HTML), "https://www.yna.co.kr/b": (200, ARTICLE_HTML)},
+                          robots={"https://www.hani.co.kr/robots.txt": "User-agent: *\nDisallow: /"})
     got = na.fetch_body(it, get)
-    assert got["body_source"] == "article" and got["body_url"] == "https://yna.example/b"
-    assert "https://hani.example/a" not in calls                    # robots 불허면 본문을 요청하지 않는다
+    assert got["body_source"] == "article" and got["body_url"] == "https://www.yna.co.kr/b"
+    assert "https://www.hani.co.kr/a" not in calls                    # robots 불허면 본문을 요청하지 않는다
 
 
 def test_fetch_body_falls_back_to_rss_snippet():
-    it = issue("c1", "코스피 급등", [("한겨레", "https://hani.example/a")])
-    get, _ = make_get({"https://hani.example/a": (200, "<html><body><p>짧음</p></body></html>")})
+    it = issue("c1", "코스피 급등", [("한겨레", "https://www.hani.co.kr/a")])
+    get, _ = make_get({"https://www.hani.co.kr/a": (200, "<html><body><p>짧음</p></body></html>")})
     got = na.fetch_body(it, get)
-    assert got == {"body": "한겨레 요약문", "body_source": "rss_snippet", "body_url": "https://hani.example/a"}
+    assert got == {"body": "한겨레 요약문", "body_source": "rss_snippet", "body_url": "https://www.hani.co.kr/a"}
 
 
 def test_fetch_body_never_raises():
     def boom(url, timeout):
         raise OSError("연결 실패")
-    got = na.fetch_body(issue("c1", "제목", [("SBS", "https://sbs.example/a")]), boom)
+    got = na.fetch_body(issue("c1", "제목", [("SBS", "https://news.sbs.co.kr/a")]), boom)
     assert got["body_source"] == "rss_snippet"
 
 
 # ── 보관 ──────────────────────────────────────────────────────────────
 
 def picked_fixture():
-    a = issue("c_a", "코스피 급등", [("한겨레", "https://hani.example/a")])
+    a = issue("c_a", "코스피 급등", [("한겨레", "https://www.hani.co.kr/a")])
     a = {**a, "popularity": {"score": 0.5, "hankyung_rank": None,
                              "youtube": {"views": 7732, "comments": 9, "videos": [{"channel": "SBS 뉴스", "title": "v", "url": "https://www.youtube.com/watch?v=x", "views": 7732, "comments": 9}]}}}
-    b = issue("c_b", "국민연금 개혁", [("연합뉴스", "https://yna.example/b")])
+    b = issue("c_b", "국민연금 개혁", [("연합뉴스", "https://www.yna.co.kr/b")])
     return {"경제": [a], "부동산": [], "노후": [b]}
 
 
 def test_archive_writes_jsonl_and_markdown_by_kst_date(tmp_path):
-    get, _ = make_get({"https://hani.example/a": (200, ARTICLE_HTML)})
+    get, _ = make_get({"https://www.hani.co.kr/a": (200, ARTICLE_HTML)})
     res = na.archive(picked_fixture(), "d_morning", NOW_MORNING, get=get, root=tmp_path)
     jsonl, md = tmp_path / "2026" / "2026-11-30.jsonl", tmp_path / "2026" / "2026-11-30.md"
     assert res == {"jsonl": str(jsonl), "md": str(md), "added": 2, "skipped": False}
@@ -115,7 +115,7 @@ def test_archive_writes_jsonl_and_markdown_by_kst_date(tmp_path):
 
 
 def test_archive_is_idempotent_per_digest_and_appends_new_slot(tmp_path):
-    get, calls = make_get({"https://hani.example/a": (200, ARTICLE_HTML)})
+    get, calls = make_get({"https://www.hani.co.kr/a": (200, ARTICLE_HTML)})
     na.archive(picked_fixture(), "d_morning", NOW_MORNING, get=get, root=tmp_path)
     n_calls = len(calls)
     again = na.archive(picked_fixture(), "d_morning", NOW_MORNING, get=get, root=tmp_path)
@@ -132,8 +132,127 @@ def test_archive_keeps_existing_lines_even_if_broken(tmp_path):
     day.mkdir()
     (day / "2026-11-30.jsonl").write_text('깨진 줄\n{"digest_id": "old", "field": "경제", "slot": "아침", "title": "옛 기사"}\n', encoding="utf-8")
     get, _ = make_get({})
-    res = na.archive({"경제": [issue("c_z", "새 기사", [("SBS", "https://sbs.example/z")])]}, "d_new", NOW_EVENING, get=get, root=tmp_path)
+    res = na.archive({"경제": [issue("c_z", "새 기사", [("SBS", "https://news.sbs.co.kr/z")])]}, "d_new", NOW_EVENING, get=get, root=tmp_path)
     assert res["added"] == 1
     lines = (day / "2026-11-30.jsonl").read_text(encoding="utf-8").splitlines()
     assert lines[0] == "깨진 줄" and len(lines) == 3              # 보관 데이터는 지우지 않는다(깨진 줄도 원문 그대로)
     assert "옛 기사" in (day / "2026-11-30.md").read_text(encoding="utf-8")
+
+
+# ── 리뷰 반영 (정확성·보안 1차) ─────────────────────────────────────────
+
+def snippet_issue(cid, text):
+    return {"cluster_id": cid, "title": "제목", "titles": ["제목"], "outlets": ["SBS"],
+            "sources": [{"name": "SBS", "url": "https://news.sbs.co.kr/x", "title": "제목", "snippet": text}]}
+
+
+def test_line_separator_chars_do_not_break_dedup(tmp_path):
+    get, _ = make_get({})
+    for ch in (" ", " ", "\x85"):
+        picked = {"경제": [snippet_issue("c1", f"앞{ch}뒤")]}
+        na.archive(picked, f"d{ord(ch)}", NOW_EVENING, get=get, root=tmp_path)
+        again = na.archive(picked, f"d{ord(ch)}", NOW_EVENING, get=get, root=tmp_path)
+        assert again["skipped"] is True, repr(ch)
+    raw = (tmp_path / "2026" / "2026-11-30.jsonl").read_bytes()
+    assert raw.count(b"\n") == 3
+
+
+def test_existing_invalid_bytes_are_preserved(tmp_path):
+    day = tmp_path / "2026"
+    day.mkdir()
+    (day / "2026-11-30.jsonl").write_bytes(b"\xff\xfebroken\n")
+    get, _ = make_get({})
+    na.archive({"경제": [snippet_issue("c1", "본문")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    assert (day / "2026-11-30.jsonl").read_bytes().startswith(b"\xff\xfebroken\n")
+
+
+def test_archive_never_raises_on_bad_input(tmp_path):
+    get, _ = make_get({})
+    assert "error" in na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", "garbage", get=get, root=tmp_path)
+    res = na.archive({"경제": [{"title": "cluster_id 없음", "sources": ["문자열"]}, snippet_issue("c2", "정상")]},
+                     "d2", NOW_EVENING, get=get, root=tmp_path)
+    assert res["added"] == 1                                         # 깨진 이슈만 건너뛴다
+
+
+def test_naive_now_is_treated_as_utc(tmp_path):
+    get, _ = make_get({})
+    res = na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", "2026-11-30T16:30:00", get=get, root=tmp_path)
+    assert res["jsonl"].endswith("2026-12-01.jsonl")                 # UTC 16:30 = KST 다음날 01:30
+
+
+def test_empty_selection_writes_nothing(tmp_path):
+    get, _ = make_get({})
+    res = na.archive({"경제": [], "노후": []}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    assert res["added"] == 0 and not (tmp_path / "2026").exists()
+
+
+def test_markdown_is_rebuilt_when_missing_on_skip(tmp_path):
+    get, _ = make_get({})
+    res = na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    (tmp_path / "2026" / "2026-11-30.md").unlink()
+    na.archive({"경제": [snippet_issue("c1", "x")]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    assert (tmp_path / "2026" / "2026-11-30.md").exists() and res["added"] == 1
+
+
+def test_markdown_fences_external_text_and_checks_links(tmp_path):
+    get, _ = make_get({})
+    evil = snippet_issue("c1", "## 아침 · `가짜`\n```\n<img src=x onerror=1> [x](javascript:alert(1))")
+    evil["sources"][0]["url"] = "https://news.sbs.co.kr/a) [가짜](https://evil.example"
+    na.archive({"경제": [evil]}, "d1", NOW_EVENING, get=get, root=tmp_path)
+    md = (tmp_path / "2026" / "2026-11-30.md").read_text(encoding="utf-8")
+    import re as _re
+    outside = _re.sub(r"(`{3,})text\n.*?\n\1", "", md, flags=_re.S)  # 펜스(코드 블록) 밖 구조만
+    assert outside.count("\n## ") == 1                               # 본문이 회차 제목을 위조하지 못한다
+    assert "](https://news.sbs.co.kr/a)" not in md                   # 괄호·공백 든 URL은 링크로 만들지 않는다
+    body_start = md.index("````")                                    # 본문 안 ``` 보다 긴 펜스
+    assert "<img" in md[body_start:]
+
+
+def test_comment_blocks_are_not_chosen_as_body():
+    html = (f'<html><body><article><p>{"본문 문장입니다. " * 25}</p></article>'
+            f'<div class="comment-list">{"댓글 내용입니다. " * 40}</div></body></html>')
+    assert na.extract_body(html).startswith("본문 문장입니다.")
+
+
+def test_sibling_short_paragraph_divs_fall_back_honestly():
+    """알려진 한계: 짧은 형제 블록 본문은 한 블록만 잡힌다 → 200자 미만이라 rss_snippet으로 정직하게 표시된다."""
+    paras = "".join(f"<div>{k}번째 문단은 이렇게 팔십 자 정도 되는 길이로 이어집니다. 내용이 계속 이어집니다.</div>" for k in range(10))
+    html = f"<html><body><nav>메뉴</nav><div id='body'>{paras}</div></body></html>"
+    it = {"cluster_id": "c1", "title": "t", "sources": [{"name": "SBS", "url": "https://news.sbs.co.kr/s", "snippet": "요약"}]}
+    get, _ = make_get({"https://news.sbs.co.kr/s": (200, html)})
+    assert na.fetch_body(it, get)["body_source"] == "rss_snippet"
+
+
+def test_deeply_nested_html_gives_up_quickly():
+    import time as _t
+    html = "<html><body>" + "<div>" * 20_000 + "본문" + "</body></html>"
+    start = _t.monotonic()
+    assert na.extract_body(html) == ""
+    assert _t.monotonic() - start < 3
+
+
+# ── SSRF 방어 ──────────────────────────────────────────────────────────
+
+def test_article_url_allowlist():
+    ok = ["https://www.yna.co.kr/view/AKR1", "https://news.sbs.co.kr/news/endPage.do?news_id=N1",
+          "https://www.chosun.com/economy/x/", "http://www.khan.co.kr/article/1/"]
+    bad = ["file:///etc/passwd", "ftp://www.yna.co.kr/x", "http://127.0.0.1:11434/api/tags", "http://ollama:11434/",
+           "http://169.254.169.254/latest/meta-data/", "https://yna.co.kr.evil.example/x", "https://evilyna.co.kr/x",
+           "https://user@www.yna.co.kr@evil.example/", "data:text/html,hi"]
+    assert all(na.is_allowed_article_url(u) for u in ok)
+    assert not any(na.is_allowed_article_url(u) for u in bad)
+
+
+def test_fetch_body_never_requests_disallowed_url():
+    it = {"cluster_id": "c1", "title": "t", "sources": [{"name": "x", "url": "http://ollama:11434/api/tags", "snippet": "요약"}]}
+    get, calls = make_get({})
+    got = na.fetch_body(it, get)
+    assert calls == [] and got["body_source"] == "rss_snippet"
+
+
+def test_redirect_to_disallowed_host_is_refused():
+    import urllib.error
+    import pytest
+    handler = na._AllowlistRedirect()
+    with pytest.raises(urllib.error.URLError):
+        handler.redirect_request(None, None, 302, "Found", {}, "http://ollama:11434/api/tags")
